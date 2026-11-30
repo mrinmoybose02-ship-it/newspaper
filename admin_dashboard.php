@@ -784,6 +784,12 @@ if ($section === "watermark" && $WM_FEATURE_LIVE && isset($_GET["preview"]) && h
 try { $pdo->exec("ALTER TABLE news ADD COLUMN subcategory_id INT DEFAULT NULL AFTER category_id"); } catch (PDOException $e) {}
 try { $pdo->exec("ALTER TABLE news ADD COLUMN updated_at DATETIME DEFAULT NULL"); } catch (PDOException $e) {}
 try { $pdo->exec("ALTER TABLE news ADD COLUMN headline VARCHAR(255) DEFAULT NULL AFTER title"); } catch (PDOException $e) {}
+// ★ FIX (news headline NULL in DB): rows saved before the headline column existed keep headline = NULL
+// (ALTER TABLE ADD COLUMN fills existing rows with the column default, which is NULL). Fill every
+// NULL/empty headline with the news title — the same fallback the single-post view already uses —
+// and keep sweeping on every load so the headline column is never NULL/empty again. Idempotent:
+// rows that already have a real headline are never touched.
+try { $pdo->exec("UPDATE news SET headline = title WHERE headline IS NULL OR headline = ''"); } catch (PDOException $e) {}
 // ========================================== Breaking News from Add News Section ==========================================
 // Add is_breaking column to news table - checkbox in Add News form toggles breaking tracker on frontend
 try { $pdo->exec("ALTER TABLE news ADD COLUMN is_breaking TINYINT(1) NOT NULL DEFAULT 0 AFTER is_featured"); } catch (PDOException $e) {}
@@ -801,6 +807,9 @@ if ($section === "add" && $_SERVER["REQUEST_METHOD"] === "POST") {
     else {
         $addData["title"] = trim($_POST["title"] ?? "");
         $addData["headline"] = trim($_POST["headline"] ?? "");
+        // ★ FIX (news headline NULL in DB): never save NULL/empty — fall back to the title,
+        // which is exactly what the single-post view displays when no custom headline is given.
+        if ($addData["headline"] === "") $addData["headline"] = $addData["title"];
         $addData["content"] = $_POST["content"] ?? "";
         $addData["tags"] = trim($_POST["tags"] ?? "");
         $addData["category_id"] = $_POST["category_id"] ?? "";
@@ -887,6 +896,9 @@ if ($section === "edit") {
         else {
             $editData["title"] = trim($_POST["title"] ?? "");
             $editData["headline"] = trim($_POST["headline"] ?? "");
+            // ★ FIX (news headline NULL in DB): never save NULL/empty — fall back to the title,
+            // which is exactly what the single-post view displays when no custom headline is given.
+            if ($editData["headline"] === "") $editData["headline"] = $editData["title"];
             $editData["content"] = $_POST["content"] ?? "";
             $editData["tags"] = trim($_POST["tags"] ?? "");
             $editData["category_id"] = $_POST["category_id"] ?? "";
@@ -979,7 +991,7 @@ if ($section === "edit") {
     }
 }
 
- $manageSuccess = ""; $manageFilter = $_GET["filter"] ?? "all"; $manageSearch = trim($_GET["sq"] ?? ""); $manageNews = []; $totalManageResults = 0; $totalPages = 1;
+ $manageSuccess = ""; $manageError = ""; $manageFilter = $_GET["filter"] ?? "all"; $manageSearch = trim($_GET["sq"] ?? ""); $manageNews = []; $totalManageResults = 0; $totalPages = 1; $editDateData = null;
 if ($section === "manage") {
     // ★ FIX (duplicate news on refresh): PRG flash messages — the add/edit/delete/toggle handlers
     // redirect here with ?msg=..., so success messages show after the redirect but no action
@@ -989,6 +1001,8 @@ if ($section === "manage") {
         case "added_breaking": $manageSuccess = "Saved successfully. Breaking News tracker-এও যোগ হয়েছে।"; break;
         case "deleted": $manageSuccess = "Deleted successfully."; break;
         case "status": $manageSuccess = "Status changed successfully."; break;
+        case "date_updated": $manageSuccess = "Last Updated date changed successfully."; break;
+        case "date_failed": $manageError = "Could not change the Last Updated date. Please try again."; break;
     }
     if (isset($_GET["delete"]) && isset($_GET["dtoken"])) { 
         if (hash_equals($_SESSION["csrf_token"] ?? "", $_GET["dtoken"])) { 
@@ -1009,6 +1023,30 @@ if ($section === "manage") {
     if (isset($_GET["toggle"]) && isset($_GET["ttoken"])) { if (hash_equals($_SESSION["csrf_token"] ?? "", $_GET["ttoken"])) { $pdo->prepare("UPDATE news SET status=IF(status='published','draft','published') WHERE id=?")->execute([(int)$_GET["toggle"]]); // ★ FIX (duplicate on refresh): redirect so F5 cannot re-toggle the status
             header("Location: ?page=admin_dashboard&section=manage&" . http_build_query(["filter" => $manageFilter, "sq" => $manageSearch, "p" => $currentPage, "msg" => "status"]));
             exit; } }
+    // ★ Last Updated edit (Manage News): Super Admin changes a news item's "Last Updated" date directly.
+    if ($currentUserPerms === null && $_SERVER["REQUEST_METHOD"] === "POST" && ($_POST["date_action"] ?? "") === "update_updated_at") {
+        $did = (int)($_POST["date_news_id"] ?? 0);
+        $dnew = trim($_POST["date_updated_at"] ?? "");
+        if (!verifyCSRF() || $did < 1 || empty($dnew)) {
+            header("Location: ?page=admin_dashboard&section=manage&" . http_build_query(["filter" => $manageFilter, "sq" => $manageSearch, "p" => $currentPage, "msg" => "date_failed"]));
+            exit;
+        }
+        try {
+            $pdo->prepare("UPDATE news SET updated_at=? WHERE id=?")->execute([date('Y-m-d H:i:s', strtotime($dnew)), $did]);
+            // ★ FIX (duplicate on refresh): PRG redirect — refreshing can never re-submit the date change.
+            header("Location: ?page=admin_dashboard&section=manage&" . http_build_query(["filter" => $manageFilter, "sq" => $manageSearch, "p" => $currentPage, "msg" => "date_updated"]));
+            exit;
+        } catch (PDOException $dErr) {
+            header("Location: ?page=admin_dashboard&section=manage&" . http_build_query(["filter" => $manageFilter, "sq" => $manageSearch, "p" => $currentPage, "msg" => "date_failed"]));
+            exit;
+        }
+    }
+    // Load the news selected for a "Last Updated" date edit (Super Admin only)
+    if ($currentUserPerms === null && isset($_GET["editdate"])) {
+        $dd = $pdo->prepare("SELECT id, title, updated_at FROM news WHERE id=?");
+        $dd->execute([(int)$_GET["editdate"]]);
+        $editDateData = $dd->fetch();
+    }
     $cs = "SELECT COUNT(*) FROM news n WHERE 1=1"; $mp = [];
     if ($manageFilter === "published") $cs .= " AND n.status='published'"; elseif ($manageFilter === "draft") $cs .= " AND n.status='draft'"; elseif ($manageFilter === "featured") $cs .= " AND n.is_featured=1";
     if ($manageSearch) { $cs .= " AND (n.title LIKE ? OR n.content LIKE ?)"; $mp[] = "%$manageSearch%"; $mp[] = "%$manageSearch%"; }
@@ -1622,9 +1660,7 @@ try { $pendingPasswordRequestsCount = (int)$pdo->query("SELECT COUNT(*) FROM pas
 <meta name="robots" content="noindex, nofollow">
 <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=Noto+Serif+Bengali:wght@400;600;700;900&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
-<?php if ($section === "add" || $section === "edit"): ?>
-<script src="https://cdn.ckeditor.com/4.22.1/standard-all/ckeditor.js"></script>
-<?php endif; ?>
+<?php $ck_part = 'head'; include __DIR__ . '/ckeditor_init.php'; ?>
 <style>
 :root{--bg:#F5F0E8;--fg:#1A1A1A;--muted:#6B6155;--accent:#C41E3A;--accent-dark:#8B1528;--accent-light:rgba(196,30,58,.08);--card:#FFF;--border:#D4C9B8;--green:#2D5016;--blue:#1E5A8C;--gold:#D4A017;--purple:#6B21A8;--sb-bg:#1A1A1A;--sb-fg:#ccc;--sb-hover:rgba(255,255,255,.08)}
 *,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
@@ -2088,16 +2124,17 @@ $__statCards = [
         <table class="data-table">
             <thead><tr><th>#</th><th>News Title</th><th>Current Date</th><th>Requested Date</th><th>Requested By</th><th>Action</th></tr></thead>
             <tbody>
-            <?php 
+            <?php
             try {
-                $reqList = $pdo->query("SELECT r.*, n.title as news_title, u.username as requester_name FROM date_change_requests r JOIN news n ON r.news_id=n.id JOIN users u ON r.requested_by=u.id WHERE r.status='pending' ORDER BY r.created_at DESC")->fetchAll();
+                // ★ FIX (N+1 queries): pull the news current publish date via the JOIN instead of one extra query per row.
+                $reqList = $pdo->query("SELECT r.*, n.title as news_title, n.created_at as news_current_date, u.username as requester_name FROM date_change_requests r JOIN news n ON r.news_id=n.id JOIN users u ON r.requested_by=u.id WHERE r.status='pending' ORDER BY r.created_at DESC")->fetchAll();
             } catch (Exception $e) { $reqList = []; }
-            foreach ($reqList as $i => $req): 
+            foreach ($reqList as $i => $req):
             ?>
                 <tr>
                     <td style="color:var(--muted);font-size:11px"><?= $i + 1 ?></td>
                     <td style="font-weight:600"><?= htmlspecialchars($req["news_title"]) ?></td>
-                    <td style="font-size:11px;color:var(--muted)"><?= date("d M Y, h:i A", strtotime($pdo->query("SELECT created_at FROM news WHERE id={$req['news_id']}")->fetchColumn())) ?></td>
+                    <td style="font-size:11px;color:var(--muted)"><?= !empty($req["news_current_date"]) ? date("d M Y, h:i A", strtotime($req["news_current_date"])) : '—' ?></td>
                     <td style="font-size:11px;color:var(--accent);font-weight:600"><?= date("d M Y, h:i A", strtotime($req["requested_date"])) ?></td>
                     <td><?= htmlspecialchars($req["requester_name"]) ?></td>
                     <td>
@@ -2109,6 +2146,31 @@ $__statCards = [
                 </tr>
             <?php endforeach; ?>
             <?php if (empty($reqList)): ?><tr><td colspan="6"><div class="empty-state"><p>No pending date change requests.</p></div></td></tr><?php endif; ?>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<!-- ★ Request history: approved/rejected decisions stay visible here (latest 10) -->
+<?php
+try { $reqHistory = $pdo->query("SELECT r.*, n.title as news_title, u.username as requester_name FROM date_change_requests r JOIN news n ON r.news_id=n.id JOIN users u ON r.requested_by=u.id WHERE r.status IN ('approved','rejected') ORDER BY r.created_at DESC LIMIT 10")->fetchAll(); } catch (Exception $e) { $reqHistory = []; }
+?>
+<div class="panel" style="margin-top:14px">
+    <div class="panel-header"><div class="panel-title"><i class="fas fa-history"></i> Recent Decisions</div></div>
+    <div class="panel-body" style="padding:0">
+        <table class="data-table">
+            <thead><tr><th>#</th><th>News Title</th><th>Requested Date</th><th>Requested By</th><th>Decision</th></tr></thead>
+            <tbody>
+            <?php foreach ($reqHistory as $i => $req): ?>
+                <tr>
+                    <td style="color:var(--muted);font-size:11px"><?= $i + 1 ?></td>
+                    <td style="font-weight:600"><?= htmlspecialchars($req["news_title"]) ?></td>
+                    <td style="font-size:11px;color:var(--accent);font-weight:600"><?= date("d M Y, h:i A", strtotime($req["requested_date"])) ?></td>
+                    <td><?= htmlspecialchars($req["requester_name"]) ?></td>
+                    <td><span class="status-badge status-<?= $req["status"] === "approved" ? "published" : "draft" ?>" style="<?= $req["status"] === "approved" ? "color:var(--green)" : "color:#dc2626" ?>"><i class="fas fa-<?= $req["status"] === "approved" ? "check" : "times" ?>"></i> <?= ucfirst($req["status"]) ?></span></td>
+                </tr>
+            <?php endforeach; ?>
+            <?php if (empty($reqHistory)): ?><tr><td colspan="5"><div class="empty-state"><p>No approved/rejected requests yet.</p></div></td></tr><?php endif; ?>
             </tbody>
         </table>
     </div>
@@ -2376,808 +2438,9 @@ if (cs && ss) {
 var fi = document.getElementById('news_image'), pr = document.getElementById('newsImgPreview'), ar = document.getElementById('newsImgArea');
 if (fi) fi.onchange = function() { if (this.files && this.files[0]) { var r = new FileReader(); r.onload = function(e) { if (pr) { pr.src = e.target.result; pr.style.display = 'block'; } if (ar) ar.classList.add('has-image'); }; r.readAsDataURL(this.files[0]); } };
 
-// CKEditor Initialization
-if (typeof CKEDITOR !== 'undefined') {
-    CKEDITOR.replace('editor1', {
-        height: 400,
-        // ===== Added 18 new plugins for a much richer toolbar =====
-        //   emoji            -> emoji panel picker (type :smile)
-        //   uploadimage      -> drag-and-drop image upload (inline base64)
-        //   copyformatting   -> paint-format brush (copy styles between elements)
-        //   codesnippet      -> syntax-highlighted code blocks (JS/PHP/Python/etc.)
-        //   mathjax          -> LaTeX math formulas (inline + display)
-        //   magicline        -> magic red line for cursor placement in tricky spots
-        //   autogrow         -> editor grows automatically with content (400-900px)
-        //   tableresize      -> drag table column borders to resize
-        //   tableselection   -> multi-cell selection in tables
-        //   tabletools       -> row/column/cell operations toolbar
-        //   sourcedialog     -> Source editor as a popup dialog (alternative)
-        //   colordialog      -> full color picker dialog (any RGB/HEX)
-        //   a11yhelp         -> accessibility help dialog (Alt+0)
-        //   liststyle        -> list properties (Roman, Alpha, custom start number)
-        //   placeholder      -> insert named placeholder token
-        //   templates        -> pre-defined content templates
-        //   preview,print    -> preview & print current content
-        //   pastefromword    -> cleaned paste from Microsoft Word
-        //   NOTE: the 'iframe' plugin is deliberately NOT loaded — its dialog round-trip rewrites every
-        //   inserted <iframe>: it strips the style attribute (embeds lose their width/height -> tiny
-        //   players) and adds sandbox="" (blocks the player JS, so embedded videos cannot play).
-        //   Without the plugin, iframes inserted via the URL inputs stay exactly as generated.
-        extraPlugins: 'justify,colorbutton,font,emoji,uploadimage,copyformatting,codesnippet,mathjax,magicline,autogrow,tableresize,tableselection,tabletools,sourcedialog,colordialog,a11yhelp,liststyle,placeholder,templates,preview,print,pastefromword',
-        // ACF fully disabled: admin-trusted content must be saved exactly as inserted.
-        // (CKEditor's default content filter was silently stripping style properties — width:100%,
-        //  max-width, margin, border, position... — from embedded <iframe>/<div> markup, shrinking
-        //  Instagram/YouTube/Facebook embeds even after the iframe plugin was removed.)
-        allowedContent: true,
-        // Only remove Save (handled by form submit button) and NewPage (would wipe content)
-        removeButtons: 'Save,NewPage',
-        toolbar: [
-            { name: 'document', items: ['Source','-','Sourcedialog','-','Templates','DocProps','Preview','Print'] },
-            { name: 'clipboard', items: ['Cut','Copy','Paste','PasteText','PasteFromWord','-','Undo','Redo','-','CopyFormatting'] },
-            { name: 'editing', items: ['Find','Replace','-','SelectAll','-','SpellChecker','Scayt','-','A11yHelp'] },
-            { name: 'forms', items: ['Form','Checkbox','Radio','TextField','Textarea','Select','Button','ImageButton','HiddenField'] },
-            '/',
-            { name: 'basicstyles', items: ['Bold','Italic','Underline','Strike','Subscript','Superscript','-','CopyFormatting','-','RemoveFormat'] },
-            { name: 'paragraph', items: ['NumberedList','BulletedList','-','Outdent','Indent','-','Blockquote','CreateDiv','-','JustifyLeft','JustifyCenter','JustifyRight','JustifyBlock','-','BidiLtr','BidiRtl','Language'] },
-            { name: 'links', items: ['Link','Unlink','Anchor'] },
-            { name: 'insert', items: ['Image','Flash','Table','HorizontalRule','Smiley','EmojiPanel','SpecialChar','PageBreak','CodeSnippet','Mathjax','Placeholder'] },
-            '/',
-            { name: 'styles', items: ['Styles','Format','Font','FontSize'] },
-            { name: 'colors', items: ['TextColor','BGColor','Colordialog'] },
-            { name: 'tools', items: ['Maximize','ShowBlocks','-','About'] }
-        ],
-        // ===== Plugin-specific configuration =====
-        // Emoji: trigger picker after 2+ chars following a colon (e.g. :smi)
-        emoji_minChars: 2,
-        // MathJax: load MathJax 2.7 from CDN for LaTeX rendering in editor & on page
-        mathJaxLib: 'https://cdnjs.cloudflare.com/ajax/libs/mathjax/2.7.9/MathJax.js?config=TeX-AMS_HTML',
-        mathJaxClass: 'math-tex',
-        // Code Snippet: dark syntax highlighting theme (matches VS Code Monokai)
-        codeSnippet_theme: 'monokai_sublime',
-        // Auto-grow: editor expands from 400px up to 900px as content grows
-        autoGrow_onStartup: true,
-        autoGrow_minHeight: 400,
-        autoGrow_maxHeight: 900,
-        // Image upload via drag-drop (uploadimage plugin) - embeds as base64 by default
-        uploadimage_supportedTypes: /(png|jpe?g|gif|webp)$/i,
-        // Copy Formatting: Ctrl+Shift+C copy / Ctrl+Shift+V paste styles
-        copyFormatting_allowRules: true,
-        copyFormatting_disallowRules: 'script;style;*[id,onclick,onmouseover]',
-        // Source dialog indentation
-        sourceAreaTabSize: 4,
-        // Allow toolbar collapse on small screens
-        toolbarCanCollapse: true,
-        toolbarStartupExpanded: true,
-        // Hide rarely-used advanced tabs to keep dialogs simple
-        removeDialogTabs: 'image:advanced;link:target;link:advanced'
-    });
-
-    // ========================================== ★ FIXED Picture Toolbar v11 (PARENT BLOCK APPROACH) ==========================================
-    // v11: Center alignment — image এর parent paragraph খুঁজে সেটার উপর text-align:center set করি
-    // কোনো wrap/unwrap নয়, কোনো insertHtml নয় — সবচেয়ে নির্ভরযোগ্য পদ্ধতি
-    // ==================================================================================================================
-
-    window.__selectedImg = null;
-
-    function __bindImgSelectionListener(editor) {
-        if (!editor || editor.__imgListenerBound) return;
-        editor.__imgListenerBound = true;
-
-        editor.on('selectionChange', function(e) {
-            var ed = e.editor;
-            var sel = ed.getSelection();
-            var selectedElement = sel ? sel.getSelectedElement() : null;
-            var img = null;
-            if (selectedElement && selectedElement.is && selectedElement.is('img')) {
-                img = selectedElement;
-            } else if (selectedElement && selectedElement.findOne) {
-                try { img = selectedElement.findOne('img'); } catch (e) {}
-            }
-            if (!img) {
-                try {
-                    var ranges = sel.getRanges();
-                    if (ranges && ranges.length > 0) {
-                        var node = ranges[0].startContainer;
-                        if (node && node.type == CKEDITOR.NODE_TEXT && node.getParent()) {
-                            node = node.getParent();
-                        }
-                        for (var i = 0; i < 6 && node; i++) {
-                            if (node.type == CKEDITOR.NODE_ELEMENT) {
-                                if (node.is && node.is('img')) { img = node; break; }
-                                try {
-                                    var found = node.findOne ? node.findOne('img') : null;
-                                    if (found) { img = found; break; }
-                                } catch (e) {}
-                            }
-                            node = node.getParent ? node.getParent() : null;
-                        }
-                    }
-                } catch (err) {}
-            }
-            var toolbar = document.getElementById('imgAlignToolbar');
-            if (!toolbar) return;
-            if (img) {
-                window.__selectedImg = img;
-                toolbar.style.display = 'flex';
-            } else {
-                if (!window.__selectedImg) {
-                    toolbar.style.display = 'none';
-                }
-            }
-        });
-
-        var editable = editor.editable();
-        if (editable) {
-            editable.on('click', function(ev) {
-                setTimeout(function() {
-                    var sel = editor.getSelection();
-                    var selectedElement = sel ? sel.getSelectedElement() : null;
-                    var img = null;
-                    if (selectedElement && selectedElement.is && selectedElement.is('img')) {
-                        img = selectedElement;
-                    } else if (selectedElement && selectedElement.findOne) {
-                        try { img = selectedElement.findOne('img'); } catch (e) {}
-                    }
-                    var toolbar = document.getElementById('imgAlignToolbar');
-                    if (!toolbar) return;
-                    if (img) {
-                        window.__selectedImg = img;
-                        toolbar.style.display = 'flex';
-                    } else {
-                        window.__selectedImg = null;
-                        toolbar.style.display = 'none';
-                    }
-                }, 50);
-            });
-        }
-    }
-
-    __bindImgSelectionListener(CKEDITOR.instances.editor1);
-    CKEDITOR.instances.editor1.on('instanceReady', function() {
-        __bindImgSelectionListener(CKEDITOR.instances.editor1);
-    });
-}
-
-function __findImgFromCurrentSelection(editor) {
-    var sel = editor.getSelection();
-    if (!sel) return null;
-    var selectedElement = sel.getSelectedElement();
-    if (selectedElement && selectedElement.is && selectedElement.is('img')) {
-        return selectedElement;
-    }
-    if (selectedElement && selectedElement.findOne) {
-        try {
-            var inner = selectedElement.findOne('img');
-            if (inner) return inner;
-        } catch (e) {}
-    }
-    try {
-        var ranges = sel.getRanges();
-        if (ranges && ranges.length > 0) {
-            var node = ranges[0].startContainer;
-            if (node && node.type == CKEDITOR.NODE_TEXT && node.getParent()) {
-                node = node.getParent();
-            }
-            for (var i = 0; i < 6 && node; i++) {
-                if (node.type == CKEDITOR.NODE_ELEMENT) {
-                    if (node.is && node.is('img')) return node;
-                    try {
-                        var found = node.findOne ? node.findOne('img') : null;
-                        if (found) return found;
-                    } catch (e) {}
-                }
-                node = node.getParent ? node.getParent() : null;
-            }
-        }
-    } catch (err) {}
-    return null;
-}
-
-// ★ v11: image এর parent block (p/div/h1-h6) খুঁজে দেয়
-function __findParentBlock(img) {
-    try {
-        var node = img.getParent();
-        for (var i = 0; i < 8 && node; i++) {
-            if (node.type == CKEDITOR.NODE_ELEMENT) {
-                var name = node.getName ? node.getName() : '';
-                if (name === 'p' || name === 'div' || name === 'h1' || name === 'h2' ||
-                    name === 'h3' || name === 'h4' || name === 'h5' || name === 'h6' ||
-                    name === 'blockquote' || name === 'li' || name === 'td' || name === 'figure') {
-                    return node;
-                }
-            }
-            node = node.getParent ? node.getParent() : null;
-        }
-    } catch (e) {}
-    return null;
-}
-
-// ★ Function to manipulate selected image inside CKEditor (FIXED v11)
-function alignImg(type) {
-    if (typeof CKEDITOR === 'undefined' || !CKEDITOR.instances.editor1) {
-        alert('Editor is not loaded yet. Please wait and try again.');
-        return;
-    }
-    var editor = CKEDITOR.instances.editor1;
-
-    var img = window.__selectedImg;
-    if (img) {
-        try {
-            var p = img.getParent ? img.getParent() : null;
-            if (!p || !img.is || !img.is('img')) {
-                img = null;
-                window.__selectedImg = null;
-            }
-        } catch (e) {
-            img = null;
-            window.__selectedImg = null;
-        }
-    }
-    if (!img) {
-        img = __findImgFromCurrentSelection(editor);
-    }
-
-    if (!img) {
-        alert('Please click on an image inside the editor first.');
-        return;
-    }
-
-    editor.focus();
-
-    try {
-        // ★ v11 CENTER: parent block এ text-align:center set করি
-        if (type === 'center') {
-            // Image এর alignment styles পরিষ্কার করি
-            img.removeStyle('float');
-            img.removeStyle('margin-left');
-            img.removeStyle('margin-right');
-            img.removeStyle('margin-top');
-            img.removeStyle('margin-bottom');
-            img.removeStyle('vertical-align');
-            img.removeStyle('clear');
-            img.removeAttribute('align');
-            // Image কে inline-block করি যাতে parent এর text-align কাজ করে
-            img.setStyle('display', 'inline-block');
-            // Parent block খুঁজি
-            var parentBlock = __findParentBlock(img);
-            if (parentBlock) {
-                // ★ parent block এ text-align:center set করি
-                parentBlock.setStyle('text-align', 'center');
-            } else {
-                // Parent না পেলে image কে centered paragraph এ wrap করার চেষ্টা করি
-                try {
-                    var imgHtml = img.getOuterHtml();
-                    editor.getSelection().selectElement(img);
-                    editor.insertHtml('<p style="text-align:center;">' + imgHtml + '</p>');
-                } catch (e) {}
-            }
-        }
-        // ★ LEFT: parent text-align clear করি, image এ float:left
-        else if (type === 'left') {
-            img.removeStyle('float');
-            img.removeStyle('display');
-            img.removeStyle('margin-left');
-            img.removeStyle('margin-right');
-            img.removeStyle('margin-top');
-            img.removeStyle('margin-bottom');
-            img.removeStyle('vertical-align');
-            img.removeStyle('clear');
-            img.removeAttribute('align');
-            // Parent এর text-align clear করি (যাতে center থেকে left হয়)
-            var pb1 = __findParentBlock(img);
-            if (pb1) pb1.removeStyle('text-align');
-            // float left set করি
-            img.setStyle('float', 'left');
-            img.setAttribute('align', 'left');
-            img.setStyle('margin-right', '15px');
-            img.setStyle('margin-bottom', '10px');
-        }
-        // ★ RIGHT: parent text-align clear, image এ float:right
-        else if (type === 'right') {
-            img.removeStyle('float');
-            img.removeStyle('display');
-            img.removeStyle('margin-left');
-            img.removeStyle('margin-right');
-            img.removeStyle('margin-top');
-            img.removeStyle('margin-bottom');
-            img.removeStyle('vertical-align');
-            img.removeStyle('clear');
-            img.removeAttribute('align');
-            var pb2 = __findParentBlock(img);
-            if (pb2) pb2.removeStyle('text-align');
-            img.setStyle('float', 'right');
-            img.setAttribute('align', 'right');
-            img.setStyle('margin-left', '15px');
-            img.setStyle('margin-bottom', '10px');
-        }
-        // ★ VERTICAL ALIGNMENT: top/middle/bottom/none
-        else if (type === 'top' || type === 'middle' || type === 'bottom' || type === 'none') {
-            img.removeStyle('float');
-            img.removeStyle('display');
-            img.removeStyle('margin-left');
-            img.removeStyle('margin-right');
-            img.removeStyle('margin-top');
-            img.removeStyle('margin-bottom');
-            img.removeStyle('vertical-align');
-            img.removeStyle('clear');
-            img.removeAttribute('align');
-            img.removeAttribute('valign');
-            // Parent এর text-align clear করি
-            var pb3 = __findParentBlock(img);
-            if (pb3) pb3.removeStyle('text-align');
-            // ★ inline-block required for vertical-align to work
-            img.setStyle('display', 'inline-block');
-            if (type === 'top') {
-                img.setStyle('vertical-align', 'top');
-                img.setAttribute('valign', 'top');
-            } else if (type === 'middle') {
-                img.setStyle('vertical-align', 'middle');
-                img.setAttribute('valign', 'middle');
-            } else if (type === 'bottom') {
-                img.setStyle('vertical-align', 'bottom');
-                img.setAttribute('valign', 'bottom');
-            }
-        }
-        // ★ ZOOM: in/out
-        else if (type === 'zoomin' || type === 'zoomout') {
-            var currentWidth = img.getStyle('width') || img.getAttribute('width');
-            if (!currentWidth) {
-                currentWidth = (img.$ && img.$.width) ? img.$.width :
-                               (img.$ && img.$.naturalWidth) ? img.$.naturalWidth : 300;
-            }
-            var numWidth = parseInt(currentWidth, 10);
-            if (!isNaN(numWidth)) {
-                if (type === 'zoomin') {
-                    numWidth = Math.round(numWidth * 1.1);
-                } else {
-                    numWidth = Math.max(50, Math.round(numWidth * 0.9));
-                }
-                img.setStyle('width', numWidth + 'px');
-                img.setStyle('height', 'auto');
-                img.removeAttribute('width');
-                img.removeAttribute('height');
-            }
-        }
-        // ★ DRAG MODE: True toggle
-        else if (type === 'drag') {
-            var isCurrentlyDraggable = img.getAttribute('draggable') === 'true';
-            if (isCurrentlyDraggable) {
-                img.removeAttribute('draggable');
-                img.removeStyle('outline');
-                img.removeStyle('cursor');
-                img.removeClass('cke_draggable_img');
-                try { editor.getSelection().selectElement(img); } catch (e) {}
-                alert('✓ Drag mode DISABLED');
-            } else {
-                editor.getSelection().selectElement(img);
-                img.setAttribute('draggable', 'true');
-                img.setStyle('outline', '2px dashed #C41E3A');
-                img.setStyle('cursor', 'move');
-                img.addClass('cke_draggable_img');
-                img.on('dragstart', function(ev) {
-                    try {
-                        if (ev.data && ev.data.$ && ev.data.$.dataTransfer) {
-                            ev.data.$.dataTransfer.setData('text/html', img.getOuterHtml());
-                            ev.data.$.dataTransfer.effectAllowed = 'move';
-                        }
-                    } catch (e) {}
-                });
-                alert('✓ Drag mode ENABLED!\n\nছবির উপর মাউসের বাম বোতাম চেপে ধরে রেখে যেকোনো জায়গায় নিয়ে যান।\nআবার Drag বাটনে চাপলে disable হবে।');
-            }
-        }
-        else {
-            return;
-        }
-
-        try {
-            editor.getSelection().selectElement(img);
-        } catch (e) {}
-        window.__selectedImg = img;
-        try { editor.fire('selectionChange'); } catch (e) {}
-    } catch (err) {
-        alert('Picture tool failed: ' + (err && err.message ? err.message : 'unknown error'));
-    }
-}
-
-// Function to insert YouTube video into CKEditor at cursor position
-function insertYoutubeToEditor() {
-    var url = document.getElementById('ytUrlInput').value;
-    if (!url) { alert('Please enter a YouTube URL.'); return; }
-    var match = url.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/);
-    if (match && match[1]) {
-        var videoId = match[1];
-        var html = '<div style="position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden; max-width: 100%; margin: 15px 0;">' +
-                   '<iframe src="https://www.youtube.com/embed/' + videoId + '" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0;" allowfullscreen></iframe>' +
-                   '</div><p>&nbsp;</p>';
-        if (typeof CKEDITOR !== 'undefined' && CKEDITOR.instances.editor1) {
-            CKEDITOR.instances.editor1.insertHtml(html);
-            document.getElementById('ytUrlInput').value = '';
-        } else { alert('Editor is not loaded yet!'); }
-    } else { alert('Invalid YouTube URL. Please enter a valid link.'); }
-}
-
-// Function to insert Facebook/Twitter/Instagram video into CKEditor at cursor position
-// Accepts BOTH a plain video URL and a full embed code (Instagram blockquote, FB plugin iframe, Twitter blockquote).
-// The frontend script that ships INSIDE every Instagram embed (auto-fit + zoom support).
-// Kept as a shared constant: the payload uses it on insert, and the editor-side repair
-// rewrites the script of embeds saved by OLDER builds (their sc() predates data-zoom /
-// data-align support) so old articles pick up the new behaviour just by opening and
-// re-saving them here.
-var IG_EMBED_SCRIPT = '<script>(function(){if(window.__igFit)return;window.__igFit=1;function ok(o){try{var h=String(o||"").split("/")[2];return /(^|\\.)instagram\\.com$/.test(h)}catch(e){return false}}function sc(f){var wrap=f.parentNode;if(!wrap||!wrap.getAttribute||wrap.getAttribute("data-ig-wrap")!=="1")return;var p=wrap.parentNode,pw=p?(p.clientWidth||p.offsetWidth||538):538;if(!pw)pw=538;var z=parseFloat(wrap.getAttribute("data-zoom"));var s=(z>=0.5&&z<=2)?Math.min(z,pw/538):Math.max(0.5,Math.min(1.4,pw/538));var al=wrap.getAttribute("data-align");wrap.style.marginLeft=(al==="left")?"0":"auto";wrap.style.marginRight=(al==="right")?"0":"auto";wrap.style.maxWidth=(z>=0.5&&z<=2)?"none":"";var h=parseFloat(f.style.height)||672;if(s>1.001||s<0.999){f.style.transform="scale("+s+")";f.style.maxWidth="none";wrap.style.width=Math.round(538*s)+"px";wrap.style.height=Math.round(h*s)+"px"}else{f.style.transform="";f.style.maxWidth="";wrap.style.width="";wrap.style.height=""}}window.addEventListener("message",function(ev){if(!ok(ev.origin))return;var d=ev.data;if(typeof d==="string"){try{d=JSON.parse(d)}catch(e){return}}if(!d||typeof d!=="object"||!d.details||typeof d.details!=="object")return;var fs=document.querySelectorAll("iframe[data-ig-auto]");for(var i=0;i<fs.length;i++){var f=fs[i],w=null;try{w=f.contentWindow}catch(e){}if(w!==ev.source)continue;var h=(typeof d.details.height==="number"&&d.details.height>0)?d.details.height:null;if(!h&&d.details.styles&&d.details.styles.length){for(var j=0;j<d.details.styles.length;j++){if(d.details.styles[j][0]==="height"){h=parseFloat(d.details.styles[j][1])||null;break}}}if(h&&h>200&&h<2500){f.style.height=Math.round(h)+"px";sc(f)}break}});var fi=document.querySelectorAll("iframe[data-ig-auto]");for(var k=0;k<fi.length;k++){sc(fi[k])}})();<\/script>';
-
-function insertSocialVideoToEditor() {
-    var raw = document.getElementById('socialVideoUrlInput').value.trim();
-    if (!raw) { alert('Please enter a Facebook, Twitter or Instagram video URL or embed code.'); return; }
-
-    // ★ Embed-code support: if the pasted input is an HTML snippet (embed code) instead of a plain URL,
-    //   extract the real video permalink from it, then continue through the normal URL flow below.
-    var url = raw;
-    if (raw.indexOf('<') !== -1) {
-        var ex = raw.match(/data-instgrm-permalink=["']([^"']+)["']/i)
-              || raw.match(/href=["']([^"']*(?:instagram\.com|instagr\.am|facebook\.com|fb\.watch|twitter\.com|x\.com)\/[^"']*)["']/i)
-              || raw.match(/plugins\/video\.php\?[^"'\s]*?href=((?:https?%3[aA]%2[fF]%2[fF]|https?:\/\/)[^"'\s&]+)/i)
-              || raw.match(/src=["']([^"']*(?:instagram\.com|instagr\.am|facebook\.com|fb\.watch|twitter\.com|x\.com)\/[^"']*)["']/i);
-        if (ex && ex[1] && ex[1].indexOf('embed.js') === -1) {
-            url = ex[1].replace(/&amp;/g, '&');
-            try { if (/^https?%3[aA]%2[fF]%2[fF]/.test(url)) url = decodeURIComponent(url); } catch (e) { /* keep as-is */ }
-            if (url.indexOf('//') === 0) url = 'https:' + url;
-        } else {
-            alert('Embed code থেকে ভিডিও লিংক পাওয়া যায়নি। আসল ভিডিও লিংক অথবা সঠিক embed code দিন।');
-            return;
-        }
-    }
-
-    var html = '';
-    var isFB = url.indexOf('facebook.com') !== -1 || url.indexOf('fb.watch') !== -1;
-    var isTwitter = url.indexOf('twitter.com') !== -1 || url.indexOf('x.com') !== -1;
-    var isInstagram = url.indexOf('instagram.com') !== -1 || url.indexOf('instagr.am') !== -1;
-    
-    if (isFB) {
-        var encodedUrl = encodeURIComponent(url);
-        html = '<div style="position: relative; max-width: 100%; margin: 15px 0;">' +
-               '<iframe src="https://www.facebook.com/plugins/video.php?height=400&href=' + encodedUrl + '&show_text=false&width=560" style="border:none;overflow:hidden;width:100%;height:400px;max-width:560px;display:block;margin:auto;" scrolling="no" frameborder="0" allowfullscreen></iframe>' +
-               '</div><p>&nbsp;</p>';
-    } else if (isTwitter) {
-        var match = url.match(/\/status\/(\d+)/);
-        if (match && match[1]) {
-            var tweetId = match[1];
-            html = '<div style="position: relative; max-width: 100%; margin: 15px auto; text-align: center;">' +
-                   '<iframe src="https://platform.twitter.com/embed/Tweet.html?id=' + tweetId + '" style="border:none;overflow:hidden;width:100%;max-width:550px;height:400px;display:block;margin:auto;" scrolling="no" frameborder="0" allowfullscreen></iframe>' +
-                   '</div><p>&nbsp;</p>';
-        } else {
-            alert('Invalid Twitter URL. Make sure it includes /status/ID');
-            return;
-        }
-    } else if (isInstagram) {
-        var igMatch = url.match(/(?:instagram\.com|instagr\.am)\/(?:[A-Za-z0-9_.]+\/)?(p|reels?|tv)\/([A-Za-z0-9_-]+)/);
-        if (igMatch && igMatch[2]) {
-            var igType = igMatch[1] === 'reels' ? 'reel' : igMatch[1];
-            // ★ Auto-fit + auto-ZOOM embed: a tiny script ships inside the embed and listens to the IG embed
-            //   page's own postMessage ({"type":"MEASURE","details":{"height":N}}) and resizes the iframe to
-            //   Instagram's natural height. Instagram's /embed page only renders at <=538px CSS width (wider
-            //   iframes go blank), and at 538px it letterboxes the video to ~380px — so the wrapper scales
-            //   the whole card up to the article column width (max 1.4x) via CSS transform: the video plays
-            //   big, and on narrow/mobile columns it scales down responsively. 672px is only the initial
-            //   height until the embed reports its real size.
-            html = '<div data-ig-wrap="1" style="position: relative; max-width: 760px; margin: 15px auto;">' +
-                   '<iframe src="https://www.instagram.com/' + igType + '/' + igMatch[2] + '/embed" data-ig-auto="1" style="border:none;overflow:hidden;width:538px;max-width:100%;height:672px;display:block;margin:0 auto;transform-origin:top left;" scrolling="no" frameborder="0" allowfullscreen></iframe>' +
-                   IG_EMBED_SCRIPT +
-                   '</div><p>&nbsp;</p>';
-        } else {
-            alert('Invalid Instagram URL. Make sure it includes /p/CODE, /reel/CODE or /tv/CODE');
-            return;
-        }
-    } else {
-        alert('Please provide a valid Facebook, Twitter or Instagram video link.');
-        return;
-    }
-    
-    if (typeof CKEDITOR !== 'undefined' && CKEDITOR.instances.editor1) {
-        CKEDITOR.instances.editor1.insertHtml(html);
-        document.getElementById('socialVideoUrlInput').value = '';
-    } else { alert('Editor is not loaded yet!'); }
-}
-
-// ★ Instagram embed auto-fit (editor side): mirror of the listener that ships inside each
-//   Instagram embed. The IG embed page posts its real size via postMessage —
-//   {"type":"MEASURE","details":{"height":N}} and {"type":"MOUNTED","details":{"styles":[["height","Npx"]]}} —
-//   so the iframe is resized to the true content height while editing (video always big, no black bars).
-window.__igOkOrigin = function(o) { try { var h = String(o || '').split('/')[2]; return /(^|\.)instagram\.com$/.test(h); } catch (e) { return false; } };
-// Scale the embed card to the article column width (Instagram's /embed page only renders
-// at <=538px CSS width and letterboxes the video to ~380px there — transform zoom makes
-// the video play big on wide columns and shrinks responsively on mobile). A manual zoom
-// (wrapper data-zoom, 0.5-2.0) overrides the auto fit; data-align sets left/center/right.
-window.__igScaleFrame = function(f) {
-    var wrap = f.parentNode;
-    if (!wrap || !wrap.getAttribute || wrap.getAttribute('data-ig-wrap') !== '1') return;
-    var p = wrap.parentNode, pw = p ? (p.clientWidth || p.offsetWidth || 538) : 538;
-    if (!pw) pw = 538;
-    var z = parseFloat(wrap.getAttribute('data-zoom'));
-    var manual = (z >= 0.5 && z <= 2);
-    var s = manual ? Math.min(z, pw / 538) : Math.max(0.5, Math.min(1.4, pw / 538));
-    var al = wrap.getAttribute('data-align');
-    wrap.style.marginLeft = (al === 'left') ? '0' : 'auto';
-    wrap.style.marginRight = (al === 'right') ? '0' : 'auto';
-    wrap.style.maxWidth = manual ? 'none' : '';
-    var h = parseFloat(f.style.height) || 672;
-    if (s > 1.001 || s < 0.999) {
-        f.style.transform = 'scale(' + s + ')';
-        f.style.maxWidth = 'none';
-        wrap.style.width = Math.round(538 * s) + 'px';
-        wrap.style.height = Math.round(h * s) + 'px';
-    } else {
-        f.style.transform = '';
-        f.style.maxWidth = '';
-        wrap.style.width = '';
-        wrap.style.height = '';
-    }
-};
-window.__igFitFrame = function(f, d) {
-    var h = (typeof d.details.height === 'number' && d.details.height > 0) ? d.details.height : null;
-    if (h === null && d.details.styles && d.details.styles.length) {
-        for (var j = 0; j < d.details.styles.length; j++) { if (d.details.styles[j][0] === 'height') { h = parseFloat(d.details.styles[j][1]) || null; break; } }
-    }
-    if (h && h > 200 && h < 2500) { f.style.height = Math.round(h) + 'px'; }
-    window.__igScaleFrame(f);
-};
-// Self-repair for embeds saved by the OLD buggy editor build: the iframe widget used to add
-// sandbox="" (blocks the player JS -> no play button, no playback) and strip the style
-// attribute (embed collapses to a ~300x150 default box). Opening an old article in this
-// editor now restores the frames automatically; just saving the article keeps the fix.
-// Editor-only CSS: let mouse events pass through the (cross-origin) video iframe so clicks /
-// double-clicks on the video reach the editor document and open the settings panel. Applied
-// via a stylesheet (never inline) so it is NOT serialized into the saved article HTML — on
-// the frontend the video stays fully playable.
-window.__igEditorCss = function(doc) {
-    if (!doc || !doc.head || doc.getElementById('igEditorCss')) return;
-    var st = doc.createElement('style');
-    st.id = 'igEditorCss';
-    st.textContent = 'iframe[data-ig-auto]{pointer-events:none !important}div[data-ig-wrap]{cursor:pointer}';
-    doc.head.appendChild(st);
-};
-// Upgrade the script block that ships inside embeds saved by OLDER builds so its sc()
-// honours data-zoom/data-align. CKEditor keeps <script> content as protected source (no
-// real script element exists in the editing DOM), so the rewrite is done at the DATA level:
-// getData -> replace the old embed script with the current IG_EMBED_SCRIPT -> setData,
-// then re-run repair/scale on the rebuilt DOM.
-window.__igUpgradeScripts = function(editor) {
-    try {
-        var can = String(window.IG_EMBED_SCRIPT || '');
-        if (!can || !editor || !editor.getData) return;
-        var data = editor.getData();
-        if (data.indexOf('window.__igFit') === -1) return;
-        var re = /<script[^>]*>\s*\(function\(\)\{if\(window\.__igFit\)[\s\S]*?<\/script>/;
-        var m = data.match(re);
-        if (!m || m[0].indexOf('data-zoom') !== -1) return;
-        editor.setData(data.replace(re, function() { return can; }));
-        setTimeout(function() {
-            try {
-                var d = editor.document.$;
-                window.__igRepairDoc(d); window.__igFitDoc(d); window.__igScaleAll(d); window.__igPanelRefreshList(d);
-            } catch (e) {}
-        }, 300);
-    } catch (e) {}
-};
-window.__igRepairDoc = function(doc) {
-    if (!doc || !doc.querySelectorAll) return;
-    window.__igEditorCss(doc);
-    var fs = doc.querySelectorAll('iframe');
-    for (var i = 0; i < fs.length; i++) {
-        var f = fs[i];
-        var src = String(f.getAttribute('src') || '');
-        var host = ''; try { host = src.split('/')[2] || ''; } catch (e) {}
-        var needReload = false;
-        if (f.hasAttribute('sandbox')) { f.removeAttribute('sandbox'); needReload = true; }
-        var st = String(f.getAttribute('style') || '');
-        var isIg = /(^|\.)instagram\.com$/.test(host) && src.indexOf('/embed') !== -1;
-        var isYt = /youtube(-nocookie)?\.com\/embed|youtu\.be/.test(src);
-        var isFb = /facebook\.com\/plugins|fb\.watch/.test(src);
-        if (isIg) {
-            var wrap = f.parentNode;
-            if (wrap && wrap.nodeName === 'DIV' && wrap.getAttribute('data-ig-wrap') !== '1') {
-                wrap.setAttribute('data-ig-wrap', '1');
-                wrap.setAttribute('style', 'position: relative; max-width: 760px; margin: 15px auto;');
-            }
-            // canonical embed style; keep the currently fitted height so a re-open does not reload-loop
-            var curH = parseFloat(f.style.height) || 672;
-            var sigSq = String(f.getAttribute('style') || '').replace(/\s+/g, '');
-            if (sigSq.indexOf('width:538px') === -1 || sigSq.indexOf('transform-origin') === -1) {
-                f.setAttribute('style', 'border:none;overflow:hidden;width:538px;max-width:100%;height:' + Math.round(curH) + 'px;display:block;margin:0 auto;transform-origin:top left;');
-                needReload = true;
-            }
-            if (!f.getAttribute('data-ig-auto')) { f.setAttribute('data-ig-auto', '1'); needReload = true; }
-        } else if (isYt) {
-            var w = f.parentNode;
-            if (w && w.nodeName === 'DIV' && String(w.getAttribute('style') || '').indexOf('padding-bottom') === -1) { w.setAttribute('style', 'position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden; max-width: 100%; margin: 15px 0;'); }
-            if (st.indexOf('width') === -1) { f.setAttribute('style', 'position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0;' + st); }
-        } else if (isFb) {
-            if (st.indexOf('max-width') === -1) { f.setAttribute('style', 'border:none;overflow:hidden;width:100%;height:400px;max-width:560px;display:block;margin:auto;' + st); needReload = true; }
-        }
-        if (needReload) { try { f.src = f.src; } catch (e) {} }
-    }
-};
-window.__igFitDoc = function(doc) {
-    if (!doc || !doc.defaultView || doc.defaultView.__igFit) return;
-    doc.defaultView.__igFit = 1;
-    doc.defaultView.addEventListener('message', function(ev) {
-        if (!window.__igOkOrigin(ev.origin)) return;
-        var d = ev.data;
-        if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) { return; } }
-        if (!d || typeof d !== 'object' || !d.details || typeof d.details !== 'object') return;
-        var fs = doc.querySelectorAll('iframe[data-ig-auto]');
-        for (var i = 0; i < fs.length; i++) { var w = null; try { w = fs[i].contentWindow; } catch (e) {} if (w === ev.source) { window.__igFitFrame(fs[i], d); break; } }
-    });
-};
-// ---- Video embed settings panel (zoom + alignment) ----
-// The panel lives in the admin form under the content editor. Clicking an embed inside the
-// editor selects it (cross-origin iframes report focusin with the iframe as target), then
-// the buttons write data-zoom (0.5-2.0) / data-align (left|center|right) on the wrapper —
-// both saved with the article and honoured by the frontend scale script.
-window.__igPanelState = { iframe: null, wrap: null };
-window.__igIsEmbed = function(f) {
-    if (!f || f.tagName !== 'IFRAME') return false;
-    var src = String(f.getAttribute('src') || '');
-    return /instagram\.com/.test(src) && src.indexOf('/embed') !== -1 && f.hasAttribute('data-ig-auto');
-};
-window.__igPanelCurScale = function() {
-    var m = String((window.__igPanelState.iframe || {}).style ? window.__igPanelState.iframe.style.transform || '' : '').match(/scale\(([0-9.]+)\)/);
-    return m ? parseFloat(m[1]) : 1;
-};
-window.__igPanelRefresh = function() {
-    var st = window.__igPanelState, v = document.getElementById('igZoomVal');
-    if (!st.iframe || !v) return;
-    var z = parseFloat(st.wrap.getAttribute('data-zoom'));
-    v.textContent = (z >= 0.5 && z <= 2) ? Math.round(z * 100) + '%' : 'Auto (' + Math.round(window.__igPanelCurScale() * 100) + '%)';
-    var al = st.wrap.getAttribute('data-align') || 'center';
-    ['left', 'center', 'right'].forEach(function(a) {
-        var b = document.getElementById('igAl_' + a);
-        if (b) { b.style.background = (a === al) ? 'var(--accent)' : '#fff'; b.style.color = (a === al) ? '#fff' : '#333'; }
-    });
-};
-window.__igPanelSelect = function(f) {
-    if (!window.__igIsEmbed(f)) return;
-    window.__igPanelState = { iframe: f, wrap: f.parentNode };
-    window.__igPanelDoc = f.ownerDocument;
-    var w = document.getElementById('igEmbedPanelWrap');
-    if (w) w.style.display = '';
-    window.__igPanelRefresh();
-    try {
-        var d = window.__igPanelDoc, sel = document.getElementById('igEmbedSelect');
-        if (d && sel) {
-            var fs = d.querySelectorAll('iframe[data-ig-auto]');
-            for (var j = 0; j < fs.length; j++) { if (fs[j] === f) { sel.value = String(j); break; } }
-        }
-    } catch (e) {}
-};
-window.__igPanelZoom = function(dir) {
-    var st = window.__igPanelState; if (!st.iframe) return;
-    var z = parseFloat(st.wrap.getAttribute('data-zoom'));
-    if (!(z >= 0.5 && z <= 2)) z = window.__igPanelCurScale() || 1;
-    z = Math.round((z + dir * 0.1) * 10) / 10;
-    if (z < 0.5) z = 0.5; if (z > 2) z = 2;
-    st.wrap.setAttribute('data-zoom', String(z));
-    window.__igScaleFrame(st.iframe);
-    window.__igPanelRefresh();
-};
-window.__igPanelAlign = function(al) {
-    var st = window.__igPanelState; if (!st.iframe) return;
-    st.wrap.setAttribute('data-align', al);
-    window.__igScaleFrame(st.iframe);
-    window.__igPanelRefresh();
-};
-window.__igPanelReset = function() {
-    var st = window.__igPanelState; if (!st.iframe) return;
-    st.wrap.removeAttribute('data-zoom');
-    st.wrap.removeAttribute('data-align');
-    window.__igScaleFrame(st.iframe);
-    window.__igPanelRefresh();
-};
-window.__igPanelFromNode = function(doc, node) {
-    var n = node;
-    while (n && n !== doc.body) {
-        if (n.getAttribute && n.getAttribute('data-ig-wrap') === '1') {
-            var f = n.querySelector('iframe[data-ig-auto]');
-            if (f) window.__igPanelSelect(f);
-            return;
-        }
-        n = n.parentNode;
-    }
-};
-// Element-level hooking: attach mousedown/dblclick DIRECTLY on each embed wrapper. Doc-level
-// listeners can be silently wiped when CKEditor re-opens the editing document (setData
-// round-trips), so the watch re-hooks unhooked wrappers — idempotent via an element flag.
-window.__igPanelSelectFrom = function(w) {
-    if (!w || !w.getAttribute || w.getAttribute('data-ig-wrap') !== '1') return;
-    var f = w.querySelector('iframe[data-ig-auto]');
-    if (f) window.__igPanelSelect(f);
-};
-window.__igPanelHookElements = function(doc) {
-    if (!doc || !doc.querySelectorAll) return;
-    var ws = doc.querySelectorAll('[data-ig-wrap]');
-    for (var i = 0; i < ws.length; i++) {
-        var w = ws[i];
-        if (w.__igPanelHooked) continue;
-        w.__igPanelHooked = 1;
-        w.addEventListener('mousedown', function(ev) { window.__igPanelSelectFrom(ev.currentTarget); });
-        w.addEventListener('dblclick', function(ev) { window.__igPanelSelectFrom(ev.currentTarget); });
-    }
-};
-window.__igPanelBind = function(doc) {
-    if (!doc || doc.__igPanelBound) return;
-    doc.__igPanelBound = 1;
-    doc.addEventListener('focusin', function(ev) { var t = ev.target; if (t && t.tagName === 'IFRAME') window.__igPanelSelect(t); });
-    doc.addEventListener('mousedown', function(ev) { window.__igPanelFromNode(doc, ev.target); });
-    doc.addEventListener('dblclick', function(ev) { window.__igPanelFromNode(doc, ev.target); });
-    window.__igPanelHookElements(doc);
-};
-window.__igPanelMaybeShow = function(doc) {
-    if (doc && doc.querySelector && doc.querySelector('iframe[data-ig-auto]')) {
-        var w = document.getElementById('igEmbedPanelWrap');
-        if (w) w.style.display = '';
-    }
-};
-// Populate the panel's video dropdown (the always-working selection path — it needs no
-// click detection inside the cross-origin embed, so it works in every environment).
-window.__igPanelRefreshList = function(doc) {
-    var sel = document.getElementById('igEmbedSelect');
-    if (!sel || !doc || !doc.querySelectorAll) return;
-    window.__igPanelDoc = doc;
-    var fs = doc.querySelectorAll('iframe[data-ig-auto]');
-    var cur = window.__igPanelState.iframe;
-    var opts = '<option value="">— Select video —</option>';
-    for (var i = 0; i < fs.length; i++) {
-        var m = String(fs[i].getAttribute('src') || '').match(/\/(p|reel|tv)\/([A-Za-z0-9_-]+)/);
-        opts += '<option value="' + i + '">Video ' + (i + 1) + (m ? ' (' + m[2] + ')' : '') + '</option>';
-    }
-    sel.innerHTML = opts;
-    if (cur) { for (var j = 0; j < fs.length; j++) { if (fs[j] === cur) { sel.value = String(j); break; } } }
-};
-(function() {
-    function on(id, fn) { var b = document.getElementById(id); if (b) b.addEventListener('click', function(e) { e.preventDefault(); fn(); }); }
-    on('igZoomIn', function() { window.__igPanelZoom(1); });
-    on('igZoomOut', function() { window.__igPanelZoom(-1); });
-    on('igAl_left', function() { window.__igPanelAlign('left'); });
-    on('igAl_center', function() { window.__igPanelAlign('center'); });
-    on('igAl_right', function() { window.__igPanelAlign('right'); });
-    on('igEmbedReset', function() { window.__igPanelReset(); });
-    var sel = document.getElementById('igEmbedSelect');
-    if (sel) sel.addEventListener('change', function() {
-        var d = window.__igPanelDoc;
-        if (!sel.value || !d || !d.querySelectorAll) return;
-        var fs = d.querySelectorAll('iframe[data-ig-auto]');
-        var f = fs[parseInt(sel.value, 10)];
-        if (f) window.__igPanelSelect(f);
-    });
-})();
-if (typeof CKEDITOR !== 'undefined') {
-    window.__igScaleAll = function(doc) { var fs = doc.querySelectorAll('iframe[data-ig-auto]'); for (var i = 0; i < fs.length; i++) { window.__igScaleFrame(fs[i]); } };
-    CKEDITOR.on('instanceReady', function(ev) {
-        try {
-            var __igDoc = ev.editor.document.$;
-            window.__igUpgradeScripts(ev.editor);
-            window.__igRepairDoc(__igDoc); window.__igFitDoc(__igDoc); window.__igScaleAll(__igDoc);
-            window.__igPanelBind(__igDoc); window.__igPanelMaybeShow(__igDoc); window.__igPanelRefreshList(__igDoc);
-            ev.editor.on('doubleclick', function(e) { try { window.__igPanelFromNode(ev.editor.document.$, e.data.getTarget().$); } catch (x) {} });
-            ev.editor.on('afterInsertHtml', function() { try { var d2 = ev.editor.document.$; window.__igRepairDoc(d2); window.__igScaleAll(d2); window.__igPanelMaybeShow(d2); window.__igPanelRefreshList(d2); } catch (x) {} });
-        } catch (e) {}
-    });
-    try { var __igEd = CKEDITOR.instances.editor1; if (__igEd) { __igEd.on('contentDom', function() { try { var __igDoc = __igEd.document.$; window.__igRepairDoc(__igDoc); window.__igFitDoc(__igDoc); window.__igScaleAll(__igDoc); window.__igPanelBind(__igDoc); window.__igPanelMaybeShow(__igDoc); window.__igPanelRefreshList(__igDoc); } catch (e) {} }); } } catch (e) {}
-    // Self-healing watch: CKEditor may swap the editing document object (setData round-trips,
-    // source-mode toggles) WITHOUT firing contentDom — the panel listeners bound at startup
-    // would then be dead. Every 1.5s, if the current doc is not bound yet, re-run repair +
-    // scale + panel binding on it. All steps are idempotent, so this is cheap and safe.
-    window.__igWatchTimer = setInterval(function() {
-        try {
-            var ed = CKEDITOR.instances.editor1;
-            if (!ed || !ed.document || !ed.document.$) return;
-            var d = ed.document.$;
-            window.__igPanelHookElements(d);
-            if (d.__igPanelBound) return;
-            window.__igRepairDoc(d); window.__igFitDoc(d); window.__igScaleAll(d);
-            window.__igPanelBind(d); window.__igPanelMaybeShow(d); window.__igPanelRefreshList(d);
-        } catch (e) {}
-    }, 1500);
-}
+</script>
+<?php $ck_part = 'init'; include __DIR__ . '/ckeditor_init.php'; ?>
+<script>
 
 // Modern Tag Input Logic
 var tagsArray = <?= json_encode(array_filter(array_map('trim', explode(',', $fD["tags"] ?? '')))) ?>;
@@ -3230,12 +2493,30 @@ if (tagPillsContainer) {
 <?php elseif ($section === "manage" && hasPerm('manage_news')): ?>
 <div class="admin-topbar"><h1><i class="fas fa-newspaper" style="color:var(--accent)"></i> Manage News</h1><div class="topbar-actions"><?php if (hasPerm('add_news')): ?><a href="?page=admin_dashboard&section=add" class="topbar-btn topbar-btn-primary"><i class="fas fa-plus"></i> Add News</a><?php endif; ?></div></div>
 <?php if ($manageSuccess): ?><div class="alert alert-success"><i class="fas fa-check-circle"></i> <?= $manageSuccess ?></div><?php endif; ?>
+<?php if ($manageError): ?><div class="alert alert-error"><i class="fas fa-exclamation-triangle"></i> <?= $manageError ?></div><?php endif; ?>
+<?php if ($editDateData): // ★ Last Updated quick-edit panel (Super Admin) ?>
+<div class="panel" style="border-left:5px solid var(--blue);margin-bottom:14px">
+<div class="panel-header"><div class="panel-title"><i class="fas fa-calendar-day"></i> Edit "Last Updated" Date</div><a href="?page=admin_dashboard&section=manage&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="btn btn-sm btn-outline"><i class="fas fa-times"></i> Cancel</a></div>
+<div class="panel-body">
+<form method="POST" style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>">
+    <input type="hidden" name="date_action" value="update_updated_at">
+    <input type="hidden" name="date_news_id" value="<?= (int)$editDateData["id"] ?>">
+    <div class="form-group" style="margin:0;flex:1;min-width:220px">
+        <label class="form-label"><?= htmlspecialchars($editDateData["title"]) ?> <span style="color:var(--muted);font-weight:400;font-size:11px">(#<?= (int)$editDateData["id"] ?>)</span></label>
+        <input type="datetime-local" name="date_updated_at" class="form-input" value="<?= !empty($editDateData["updated_at"]) ? date('Y-m-d\TH:i', strtotime($editDateData["updated_at"])) : date('Y-m-d\TH:i') ?>" required>
+        <div class="form-hint">Only the "Last Updated" column changes — the Publish Date stays untouched.</div>
+    </div>
+    <button type="submit" class="btn btn-primary"><i class="fas fa-save"></i> Save Date</button>
+</form>
+</div></div>
+<?php endif; ?>
 <div class="panel"><div class="panel-header">
 <div class="filter-tabs"><?php foreach (["all"=>"All","published"=>"Published","draft"=>"Draft","featured"=>"Featured"] as $f => $l): ?><a href="?page=admin_dashboard&section=manage&filter=<?= $f ?>" class="filter-tab <?= $manageFilter === $f ? 'active' : '' ?>"><?= $l ?></a><?php endforeach; ?></div>
 <form method="GET" style="display:flex;gap:6px"><input type="hidden" name="page" value="admin_dashboard"><input type="hidden" name="section" value="manage"><input type="hidden" name="filter" value="<?= $manageFilter ?>"><input type="text" name="sq" class="form-input" style="width:200px;padding:6px 10px;font-size:12px" placeholder="Search..." value="<?= htmlspecialchars($manageSearch) ?>"><button type="submit" class="btn btn-sm btn-outline"><i class="fas fa-search"></i></button></form>
 </div><div class="panel-body" style="padding:0"><table class="data-table"><thead><tr><th>ID</th><th>Title</th><th>Category</th><th>Status</th><th>Publish Date & Time</th><th>Last Updated</th><th>Action</th></tr></thead><tbody>
 <?php foreach ($manageNews as $mn): ?>
-<tr><td style="color:var(--muted);font-size:11px"><?= $mn["id"] ?></td><td><div style="display:flex;align-items:center;gap:8px"><?php if (!empty($mn["image"])): ?><img src="<?= htmlspecialchars($mn["image"]) ?>" class="img-thumb" alt=""><?php endif; ?><div class="tbl-title"><?= htmlspecialchars($mn["title"]) ?></div></div></td><td style="font-size:12px"><?= htmlspecialchars($mn["category_name"] ?? "—") ?></td><td><span class="status-badge status-<?= $mn["status"] ?>"><i class="fas fa-circle"></i> <?= $mn["status"] === "published" ? "Published" : "Draft" ?></span></td><td style="font-size:11px;color:var(--muted);white-space:nowrap"><?= !empty($mn["created_at"]) ? date("d M Y, h:i A", strtotime($mn["created_at"])) : '—' ?></td><td style="font-size:11px;color:var(--blue);white-space:nowrap"><?= !empty($mn["updated_at"]) ? date("d M Y, h:i A", strtotime($mn["updated_at"])) : '—' ?></td><td><div class="tbl-actions"><a href="?page=admin_dashboard&section=edit&id=<?= $mn["id"] ?>" class="tbl-btn tbl-btn-edit"><i class="fas fa-pen"></i></a><a href="?page=admin_dashboard&section=manage&toggle=<?= $mn["id"] ?>&ttoken=<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="tbl-btn tbl-btn-toggle"><i class="fas fa-<?= $mn["status"] === 'published' ? 'eye-slash' : 'eye' ?>"></i></a><a href="?page=admin_dashboard&section=manage&delete=<?= $mn["id"] ?>&dtoken=<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="tbl-btn tbl-btn-delete" onclick="return confirm('Are you sure you want to delete?')"><i class="fas fa-trash"></i></a></div></td></tr>
+<tr><td style="color:var(--muted);font-size:11px"><?= $mn["id"] ?></td><td><div style="display:flex;align-items:center;gap:8px"><?php if (!empty($mn["image"])): ?><img src="<?= htmlspecialchars($mn["image"]) ?>" class="img-thumb" alt=""><?php endif; ?><div class="tbl-title"><?= htmlspecialchars($mn["title"]) ?></div></div></td><td style="font-size:12px"><?= htmlspecialchars($mn["category_name"] ?? "—") ?></td><td><span class="status-badge status-<?= $mn["status"] ?>"><i class="fas fa-circle"></i> <?= $mn["status"] === "published" ? "Published" : "Draft" ?></span></td><td style="font-size:11px;color:var(--muted);white-space:nowrap"><?= !empty($mn["created_at"]) ? date("d M Y, h:i A", strtotime($mn["created_at"])) : '—' ?></td><td style="font-size:11px;color:var(--blue);white-space:nowrap"><?= !empty($mn["updated_at"]) ? date("d M Y, h:i A", strtotime($mn["updated_at"])) : '—' ?></td><td><div class="tbl-actions"><?php if ($currentUserPerms === null): ?><a href="?page=admin_dashboard&section=manage&editdate=<?= $mn["id"] ?>&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="tbl-btn" title="Edit Last Updated date" style="color:var(--blue)"><i class="fas fa-calendar-day"></i></a><?php endif; ?><a href="?page=admin_dashboard&section=edit&id=<?= $mn["id"] ?>" class="tbl-btn tbl-btn-edit"><i class="fas fa-pen"></i></a><a href="?page=admin_dashboard&section=manage&toggle=<?= $mn["id"] ?>&ttoken=<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="tbl-btn tbl-btn-toggle"><i class="fas fa-<?= $mn["status"] === 'published' ? 'eye-slash' : 'eye' ?>"></i></a><a href="?page=admin_dashboard&section=manage&delete=<?= $mn["id"] ?>&dtoken=<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="tbl-btn tbl-btn-delete" onclick="return confirm('Are you sure you want to delete?')"><i class="fas fa-trash"></i></a></div></td></tr>
 <?php endforeach; ?>
 <?php if (empty($manageNews)): ?><tr><td colspan="7"><div class="empty-state"><i class="fas fa-inbox"></i><p>No news found</p></div></td></tr><?php endif; ?>
 </tbody></table></div>
@@ -4850,6 +4131,32 @@ $browserIcons = [
     <p style="font-size:13px;color:var(--muted)">Please contact an administrator to grant access.</p>
     <a href="?page=admin_dashboard&section=dashboard" class="btn btn-primary" style="margin-top:16px"><i class="fas fa-arrow-left"></i> Back to Dashboard</a>
 </div></div>
+<?php endif; ?>
+
+<?php // ★ Date change popup (global): fires on ANY admin section when NEW date change requests arrive.
+      // Baseline = last count the Super Admin has seen; if the pending count drops (requests approved/rejected)
+      // the baseline resets, so the next new request pops up again. Skipped on the date_requests section itself. ?>
+<?php if ($currentUserPerms === null && $section !== "date_requests"):
+    $__dateSeen = (int)($_SESSION['date_popup_seen'] ?? 0);
+    if ($pendingDateRequestsCount < $__dateSeen) { $_SESSION['date_popup_seen'] = $pendingDateRequestsCount; $__dateSeen = $pendingDateRequestsCount; }
+    $__datePopup = ($pendingDateRequestsCount > 0 && $pendingDateRequestsCount > $__dateSeen);
+    if ($__datePopup) $_SESSION['date_popup_seen'] = $pendingDateRequestsCount;
+?>
+<?php if ($__datePopup): ?>
+<script>
+(function(){
+    var count = <?= (int)$pendingDateRequestsCount ?>;
+    var go = confirm(
+        '📅 Date Change Approval Required!\n\n' +
+        'A user requested a publish-date change on ' + count + ' news item' + (count > 1 ? 's' : '') + '.\n\n' +
+        'Click OK to review and approve/reject now,\nor Cancel to stay here.'
+    );
+    if (go) {
+        window.location.href = '?page=admin_dashboard&section=date_requests';
+    }
+})();
+</script>
+<?php endif; ?>
 <?php endif; ?>
 
 </main>

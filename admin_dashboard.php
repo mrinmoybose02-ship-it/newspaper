@@ -1692,9 +1692,29 @@ try { $pendingUsersCount = (int)$pdo->query("SELECT COUNT(*) FROM users WHERE is
 
  $pendingDateRequestsCount = 0;
 try {
+    // ★ FIX (approved request still showing as pending): if the same change (same news + same type
+    // + same requested date & time) was already APPROVED, leftover identical pending rows are stale
+    // — resolve them automatically so the panel never shows an already-approved request as pending.
+    // A rejected twin is deliberately left alone: re-submitting after a rejection must stay possible.
+    $__allDateReqs = $pdo->query("SELECT id, news_id, date_type, requested_date, status FROM date_change_requests")->fetchAll(PDO::FETCH_ASSOC);
+    $__decidedGroups = [];
+    foreach ($__allDateReqs as $__dr) {
+        if ($__dr['status'] === 'pending') continue;
+        $__dgk = $__dr['news_id'].'|'.($__dr['date_type'] ?: 'publish').'|'.$__dr['requested_date'];
+        if (($__decidedGroups[$__dgk] ?? '') !== 'approved') $__decidedGroups[$__dgk] = $__dr['status'];
+    }
+    $__stalePendingIds = [];
+    foreach ($__allDateReqs as $__dr) {
+        if ($__dr['status'] !== 'pending') continue;
+        $__dgk = $__dr['news_id'].'|'.($__dr['date_type'] ?: 'publish').'|'.$__dr['requested_date'];
+        if (($__decidedGroups[$__dgk] ?? '') === 'approved') $__stalePendingIds[] = (int)$__dr['id'];
+    }
+    if ($__stalePendingIds) {
+        $pdo->exec("UPDATE date_change_requests SET status='approved' WHERE id IN (".implode(',', $__stalePendingIds).")");
+    }
     // ★ FIX (double title in Date Requests): count DISTINCT pending requests — same news + same
     // type + same requested date & time counts as ONE (matches the deduplicated panel below),
-    // while a different date & time still counts separately.
+    // while a different date & time still counts separately. Counted AFTER the cleanup above.
     $__pendingRows = $pdo->query("SELECT news_id, date_type, requested_date FROM date_change_requests WHERE status='pending'")->fetchAll(PDO::FETCH_ASSOC);
     $__seenPending = [];
     foreach ($__pendingRows as $__pr) {
@@ -2217,7 +2237,11 @@ $__statCards = [
                     $__reqRow['__extra_requesters'] = [];
                     $__reqDedup[$__reqKey] = $__reqRow;
                 } else {
-                    $__reqDedup[$__reqKey]['__extra_requesters'][] = $__reqRow['requester_name'];
+                    // ★ FIX (double username): the same user requesting twice must appear ONCE in
+                    // "Requested By" — only genuinely different usernames are appended.
+                    if ($__reqRow['requester_name'] !== $__reqDedup[$__reqKey]['requester_name'] && !in_array($__reqRow['requester_name'], $__reqDedup[$__reqKey]['__extra_requesters'], true)) {
+                        $__reqDedup[$__reqKey]['__extra_requesters'][] = $__reqRow['requester_name'];
+                    }
                 }
             }
             $reqList = array_values($__reqDedup);
@@ -2260,7 +2284,10 @@ foreach ($reqHistory as $__histRow) {
         $__histRow['__extra_requesters'] = [];
         $__histDedup[$__histKey] = $__histRow;
     } else {
-        $__histDedup[$__histKey]['__extra_requesters'][] = $__histRow['requester_name'];
+        // ★ FIX (double username): same user's duplicate decision shows the name once here too.
+        if ($__histRow['requester_name'] !== $__histDedup[$__histKey]['requester_name'] && !in_array($__histRow['requester_name'], $__histDedup[$__histKey]['__extra_requesters'], true)) {
+            $__histDedup[$__histKey]['__extra_requesters'][] = $__histRow['requester_name'];
+        }
     }
 }
 $reqHistory = array_slice(array_values($__histDedup), 0, 10);

@@ -403,10 +403,15 @@ try {
         news_id INT NOT NULL,
         requested_by INT NOT NULL,
         requested_date DATETIME NOT NULL,
+        date_type VARCHAR(20) DEFAULT 'publish',
         status VARCHAR(20) DEFAULT 'pending',
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )");
 } catch (Exception $e) {}
+// ★ date_type marks WHAT the request changes: 'publish' = Publish Date (created_at, from the news form),
+// 'updated' = "Last Updated" (updated_at, from the inline Manage News editor). Self-heal for tables
+// created before the column existed; idempotent — a no-op once the column is present.
+try { $pdo->exec("ALTER TABLE date_change_requests ADD COLUMN date_type VARCHAR(20) DEFAULT 'publish'"); } catch (PDOException $e) {}
 
 // ★ Self-heal site_settings table (site logo / contact / festival settings live here).
 //   1) Table missing → create it.  2) Old table without updated_at column → add it.
@@ -447,6 +452,12 @@ try {
     )");
 } catch (Exception $e) {}
 
+// ★ Manual "Last Updated" override flag (user request): 1 = the date was set by hand in Manage News, so no
+// automatic save can ever overwrite it afterwards (edit-save stamping and date-request approval both respect
+// this flag). Default 0 = automatic behavior. Created here — before the handlers below reference it — and
+// idempotent: if the column already exists the ALTER is a harmless no-op.
+try { $pdo->exec("ALTER TABLE news ADD COLUMN updated_at_manual TINYINT(1) NOT NULL DEFAULT 0"); } catch (PDOException $e) {}
+
  $section = $_GET["section"] ?? "dashboard";
  $validSections = ["dashboard", "add", "edit", "manage", "articles", "epaper", "categories", "social", "contact", "watermark", "ads", "password", "api_subcategories", "nse_market", "api_nse_data", "api_ad_click", "videos", "home_panels", "breaking_speed", "users", "date_requests", "visitor_stats", "password_requests"];
 if (!in_array($section, $validSections)) $section = "dashboard";
@@ -460,15 +471,34 @@ if ($section === "date_requests" && $currentUserPerms === null) {
             $reqStmt->execute([$rid]);
             $reqData = $reqStmt->fetch(PDO::FETCH_ASSOC);
             if ($reqData) {
-                $pdo->prepare("UPDATE news SET created_at=? WHERE id=?")->execute([$reqData['requested_date'], $reqData['news_id']]);
-                $pdo->prepare("UPDATE date_change_requests SET status='approved' WHERE id=?")->execute([$rid]);
-                $umsg = "Date change request approved and applied successfully.";
+                if (($reqData['date_type'] ?? 'publish') === 'updated') {
+                    // ★ "Last Updated" request: approval sets the Last Updated date and pins it (manual flag),
+                    // so no automatic save ever overwrites the approved value.
+                    $pdo->prepare("UPDATE news SET updated_at=?, updated_at_manual=1 WHERE id=?")->execute([$reqData['requested_date'], $reqData['news_id']]);
+                    $umsg = "Last Updated date request approved and applied successfully.";
+                } else {
+                    // ★ Publish Date request: Last Updated mirrors it in automatic mode; a manually-set Last
+                    // Updated (updated_at_manual=1) is never changed automatically — only its Publish Date moves.
+                    $pdo->prepare("UPDATE news SET created_at=?, updated_at=IF(updated_at_manual=1, updated_at, ?) WHERE id=?")->execute([$reqData['requested_date'], $reqData['requested_date'], $reqData['news_id']]);
+                    $umsg = "Date change request approved and applied successfully.";
+                }
+                // ★ FIX (double title in Date Requests): resolving one request also resolves every
+                // identical pending duplicate (same news + same type + same requested date & time),
+                // so the panel/badge never keep showing the same change after it was handled.
+                $pdo->prepare("UPDATE date_change_requests SET status='approved' WHERE status='pending' AND news_id=? AND IFNULL(date_type,'publish')=? AND requested_date=?")->execute([$reqData['news_id'], $reqData['date_type'] ?? 'publish', $reqData['requested_date']]);
             }
         }
     }
     if (isset($_GET['reject']) && isset($_GET['token'])) {
         if (hash_equals($_SESSION['csrf_token'] ?? "", $_GET['token'])) {
-            $pdo->prepare("UPDATE date_change_requests SET status='rejected' WHERE id=?")->execute([(int)$_GET['reject']]);
+            $rjId = (int)$_GET['reject'];
+            $rjStmt = $pdo->prepare("SELECT * FROM date_change_requests WHERE id=?");
+            $rjStmt->execute([$rjId]);
+            $rjData = $rjStmt->fetch(PDO::FETCH_ASSOC);
+            if ($rjData) {
+                // ★ FIX (double title): a rejected change is rejected for every identical pending duplicate too.
+                $pdo->prepare("UPDATE date_change_requests SET status='rejected' WHERE status='pending' AND news_id=? AND IFNULL(date_type,'publish')=? AND requested_date=?")->execute([$rjData['news_id'], $rjData['date_type'] ?? 'publish', $rjData['requested_date']]);
+            }
             $umsg = "Date change request rejected.";
         }
     }
@@ -783,6 +813,16 @@ if ($section === "watermark" && $WM_FEATURE_LIVE && isset($_GET["preview"]) && h
 
 try { $pdo->exec("ALTER TABLE news ADD COLUMN subcategory_id INT DEFAULT NULL AFTER category_id"); } catch (PDOException $e) {}
 try { $pdo->exec("ALTER TABLE news ADD COLUMN updated_at DATETIME DEFAULT NULL"); } catch (PDOException $e) {}
+// ★ FIX (automatic "Last Updated" change): if the live table already has updated_at defined as
+// TIMESTAMP ... ON UPDATE CURRENT_TIMESTAMP, MySQL itself would bump the date on every row update
+// (status toggle, category cleanup, anything). Normalize the column to plain DATETIME so the date
+// can only ever change when this app writes it explicitly. Idempotent: if the column is already
+// DATETIME DEFAULT NULL this changes nothing, and existing values are always preserved.
+try { $pdo->exec("ALTER TABLE news MODIFY updated_at DATETIME DEFAULT NULL"); } catch (PDOException $e) {}
+// ★ (user request): a news that has never been edited shows its Publish Date as "Last Updated" (updated_at
+// = created_at on creation). This sweep only back-fills rows whose updated_at is still NULL (legacy rows);
+// rows carrying a real edit-time stamp keep it — the day of the last save is shown as "Last Updated".
+try { $pdo->exec("UPDATE news SET updated_at = created_at WHERE updated_at IS NULL"); } catch (PDOException $e) {}
 try { $pdo->exec("ALTER TABLE news ADD COLUMN headline VARCHAR(255) DEFAULT NULL AFTER title"); } catch (PDOException $e) {}
 // ★ FIX (news headline NULL in DB): rows saved before the headline column existed keep headline = NULL
 // (ALTER TABLE ADD COLUMN fills existing rows with the column default, which is NULL). Fill every
@@ -843,6 +883,9 @@ if ($section === "add" && $_SERVER["REQUEST_METHOD"] === "POST") {
                 try {
                     $firstSubId = !empty($addData["subcategories"]) ? (int)$addData["subcategories"][0] : null;
                     $news_created_at = !empty($addData["created_at"]) ? date('Y-m-d H:i:s', strtotime($addData["created_at"])) : date('Y-m-d H:i:s');
+                    // ★ Last Updated stamps the REAL posting moment (date('Y-m-d H:i:s') at INSERT time) — the
+                    // same for Super Admin and other users, whatever publish date was chosen. The chosen publish
+                    // date goes to created_at only; edit-saves stamp it from the first edit onwards.
                     $pdo->prepare("INSERT INTO news (title, headline, slug, content, image, tags, category_id, subcategory_id, author, status, is_featured, is_breaking, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                         ->execute([$addData["title"], $addData["headline"], $addData["slug"], $addData["content"], $addData["image"], $addData["tags"], !empty($addData["category_id"]) ? (int)$addData["category_id"] : null, $firstSubId, $addData["author"], $addData["status"], $addData["is_featured"], $addData["is_breaking"], $news_created_at, date('Y-m-d H:i:s')]);
                     $nid = $pdo->lastInsertId();
@@ -941,12 +984,24 @@ if ($section === "edit") {
                             $requested_date = trim($_POST["requested_date"] ?? "");
                             if (!empty($requested_date)) {
                                 $req_date_sql = date('Y-m-d H:i:s', strtotime($requested_date));
-                                $pdo->prepare("INSERT INTO date_change_requests (news_id, requested_by, requested_date, status) VALUES (?, ?, ?, 'pending')")->execute([$eid, $_SESSION['user_id'], $req_date_sql]);
+                                // ★ FIX (double title in Date Requests): skip the insert when an identical
+                                // pending request (same news + same type + same requested date & time) already
+                                // exists — regardless of who requested it. A different date & time still gets its own row.
+                                $__dupStmt = $pdo->prepare("SELECT id FROM date_change_requests WHERE news_id=? AND IFNULL(date_type,'publish')='publish' AND requested_date=? AND status='pending' LIMIT 1");
+                                $__dupStmt->execute([$eid, $req_date_sql]);
+                                if (!$__dupStmt->fetch()) {
+                                    $pdo->prepare("INSERT INTO date_change_requests (news_id, requested_by, requested_date, date_type, status) VALUES (?, ?, ?, 'publish', 'pending')")->execute([$eid, $_SESSION['user_id'], $req_date_sql]);
+                                }
                                 $__editFlash = "updated_req";
                             }
                         }
                         
-                        $pdo->prepare("UPDATE news SET title=?, headline=?, slug=?, content=?, image=?, tags=?, category_id=?, subcategory_id=?, author=?, status=?, is_featured=?, is_breaking=?, created_at=?, updated_at=? WHERE id=?")
+                        // ★ (user request): the day a news is updated & saved shows as its "Last Updated" — every
+                        // edit-save stamps updated_at with the save moment, for every user. The Publish Date
+                        // (created_at) is written separately from the Publish Date field and is not affected.
+                        // Exception (manual override): a Last Updated date set by hand in Manage News
+                        // (updated_at_manual=1) is never changed automatically — the IF() keeps it untouched.
+                        $pdo->prepare("UPDATE news SET title=?, headline=?, slug=?, content=?, image=?, tags=?, category_id=?, subcategory_id=?, author=?, status=?, is_featured=?, is_breaking=?, created_at=?, updated_at=IF(updated_at_manual=1, updated_at, ?) WHERE id=?")
                             ->execute([$editData["title"], $editData["headline"], $editData["slug"], $editData["content"], $editData["image"], $editData["tags"], !empty($editData["category_id"]) ? (int)$editData["category_id"] : null, $firstSubId, $editData["author"], $editData["status"], $editData["is_featured"], $editData["is_breaking"], $news_created_at, date('Y-m-d H:i:s'), $eid]);
                         saveNewsSubcategories($pdo, $eid, $editData["subcategories"]);
                         
@@ -991,7 +1046,7 @@ if ($section === "edit") {
     }
 }
 
- $manageSuccess = ""; $manageError = ""; $manageFilter = $_GET["filter"] ?? "all"; $manageSearch = trim($_GET["sq"] ?? ""); $manageNews = []; $totalManageResults = 0; $totalPages = 1; $editDateData = null;
+ $manageSuccess = ""; $manageError = ""; $manageFilter = $_GET["filter"] ?? "all"; $manageSearch = trim($_GET["sq"] ?? ""); $manageNews = []; $totalManageResults = 0; $totalPages = 1;
 if ($section === "manage") {
     // ★ FIX (duplicate news on refresh): PRG flash messages — the add/edit/delete/toggle handlers
     // redirect here with ?msg=..., so success messages show after the redirect but no action
@@ -1002,6 +1057,7 @@ if ($section === "manage") {
         case "deleted": $manageSuccess = "Deleted successfully."; break;
         case "status": $manageSuccess = "Status changed successfully."; break;
         case "date_updated": $manageSuccess = "Last Updated date changed successfully."; break;
+        case "date_request_sent": $manageSuccess = "Your Last Updated date change request has been sent to Super Admin for approval."; break;
         case "date_failed": $manageError = "Could not change the Last Updated date. Please try again."; break;
     }
     if (isset($_GET["delete"]) && isset($_GET["dtoken"])) { 
@@ -1023,8 +1079,11 @@ if ($section === "manage") {
     if (isset($_GET["toggle"]) && isset($_GET["ttoken"])) { if (hash_equals($_SESSION["csrf_token"] ?? "", $_GET["ttoken"])) { $pdo->prepare("UPDATE news SET status=IF(status='published','draft','published') WHERE id=?")->execute([(int)$_GET["toggle"]]); // ★ FIX (duplicate on refresh): redirect so F5 cannot re-toggle the status
             header("Location: ?page=admin_dashboard&section=manage&" . http_build_query(["filter" => $manageFilter, "sq" => $manageSearch, "p" => $currentPage, "msg" => "status"]));
             exit; } }
-    // ★ Last Updated edit (Manage News): Super Admin changes a news item's "Last Updated" date directly.
-    if ($currentUserPerms === null && $_SERVER["REQUEST_METHOD"] === "POST" && ($_POST["date_action"] ?? "") === "update_updated_at") {
+    // ★ Manual "Last Updated" change (Manage News, inline in the row — no separate field/panel).
+    // Super Admin: applies directly AND marks the row updated_at_manual=1, so no automatic save ever
+    // overwrites it afterwards. Other users: the change becomes a pending request (date_type='updated')
+    // that Super Admin approves/rejects from the Date Requests section — the popup notifies them.
+    if ($_SERVER["REQUEST_METHOD"] === "POST" && ($_POST["date_action"] ?? "") === "update_updated_at") {
         $did = (int)($_POST["date_news_id"] ?? 0);
         $dnew = trim($_POST["date_updated_at"] ?? "");
         if (!verifyCSRF() || $did < 1 || empty($dnew)) {
@@ -1032,20 +1091,27 @@ if ($section === "manage") {
             exit;
         }
         try {
-            $pdo->prepare("UPDATE news SET updated_at=? WHERE id=?")->execute([date('Y-m-d H:i:s', strtotime($dnew)), $did]);
-            // ★ FIX (duplicate on refresh): PRG redirect — refreshing can never re-submit the date change.
-            header("Location: ?page=admin_dashboard&section=manage&" . http_build_query(["filter" => $manageFilter, "sq" => $manageSearch, "p" => $currentPage, "msg" => "date_updated"]));
+            if ($currentUserPerms === null) {
+                $pdo->prepare("UPDATE news SET updated_at=?, updated_at_manual=1 WHERE id=?")->execute([date('Y-m-d H:i:s', strtotime($dnew)), $did]);
+                // ★ FIX (duplicate on refresh): PRG redirect — refreshing can never re-submit the date change.
+                header("Location: ?page=admin_dashboard&section=manage&" . http_build_query(["filter" => $manageFilter, "sq" => $manageSearch, "p" => $currentPage, "msg" => "date_updated"]));
+            } else {
+                $__reqDateSql = date('Y-m-d H:i:s', strtotime($dnew));
+                // ★ FIX (double title in Date Requests): skip the insert when an identical pending
+                // request (same news + same type + same requested date & time) already exists —
+                // regardless of who requested it. A different date & time still gets its own row.
+                $__dupStmt = $pdo->prepare("SELECT id FROM date_change_requests WHERE news_id=? AND IFNULL(date_type,'publish')='updated' AND requested_date=? AND status='pending' LIMIT 1");
+                $__dupStmt->execute([$did, $__reqDateSql]);
+                if (!$__dupStmt->fetch()) {
+                    $pdo->prepare("INSERT INTO date_change_requests (news_id, requested_by, requested_date, date_type, status) VALUES (?, ?, ?, 'updated', 'pending')")->execute([$did, $_SESSION['user_id'], $__reqDateSql]);
+                }
+                header("Location: ?page=admin_dashboard&section=manage&" . http_build_query(["filter" => $manageFilter, "sq" => $manageSearch, "p" => $currentPage, "msg" => "date_request_sent"]));
+            }
             exit;
         } catch (PDOException $dErr) {
             header("Location: ?page=admin_dashboard&section=manage&" . http_build_query(["filter" => $manageFilter, "sq" => $manageSearch, "p" => $currentPage, "msg" => "date_failed"]));
             exit;
         }
-    }
-    // Load the news selected for a "Last Updated" date edit (Super Admin only)
-    if ($currentUserPerms === null && isset($_GET["editdate"])) {
-        $dd = $pdo->prepare("SELECT id, title, updated_at FROM news WHERE id=?");
-        $dd->execute([(int)$_GET["editdate"]]);
-        $editDateData = $dd->fetch();
     }
     $cs = "SELECT COUNT(*) FROM news n WHERE 1=1"; $mp = [];
     if ($manageFilter === "published") $cs .= " AND n.status='published'"; elseif ($manageFilter === "draft") $cs .= " AND n.status='draft'"; elseif ($manageFilter === "featured") $cs .= " AND n.is_featured=1";
@@ -1625,7 +1691,17 @@ if (!function_exists('secLink')) { function secLink($s, $i, $l, $b = "") { globa
 try { $pendingUsersCount = (int)$pdo->query("SELECT COUNT(*) FROM users WHERE is_approved = 0")->fetchColumn(); } catch (Exception $e) {}
 
  $pendingDateRequestsCount = 0;
-try { $pendingDateRequestsCount = (int)$pdo->query("SELECT COUNT(*) FROM date_change_requests WHERE status='pending'")->fetchColumn(); } catch (Exception $e) {}
+try {
+    // ★ FIX (double title in Date Requests): count DISTINCT pending requests — same news + same
+    // type + same requested date & time counts as ONE (matches the deduplicated panel below),
+    // while a different date & time still counts separately.
+    $__pendingRows = $pdo->query("SELECT news_id, date_type, requested_date FROM date_change_requests WHERE status='pending'")->fetchAll(PDO::FETCH_ASSOC);
+    $__seenPending = [];
+    foreach ($__pendingRows as $__pr) {
+        $__pk = $__pr['news_id'].'|'.($__pr['date_type'] ?: 'publish').'|'.$__pr['requested_date'];
+        if (!isset($__seenPending[$__pk])) { $__seenPending[$__pk] = true; $pendingDateRequestsCount++; }
+    }
+} catch (Exception $e) {}
 
 // ★ Count pending password change requests (for popup notification on dashboard)
 $pendingPasswordRequestsCount = 0;
@@ -2122,21 +2198,39 @@ $__statCards = [
     <div class="panel-header"><div class="panel-title"><i class="fas fa-list"></i> Pending Requests</div></div>
     <div class="panel-body" style="padding:0">
         <table class="data-table">
-            <thead><tr><th>#</th><th>News Title</th><th>Current Date</th><th>Requested Date</th><th>Requested By</th><th>Action</th></tr></thead>
+            <thead><tr><th>#</th><th>News Title</th><th>Type</th><th>Current Date</th><th>Requested Date</th><th>Requested By</th><th>Action</th></tr></thead>
             <tbody>
             <?php
             try {
                 // ★ FIX (N+1 queries): pull the news current publish date via the JOIN instead of one extra query per row.
-                $reqList = $pdo->query("SELECT r.*, n.title as news_title, n.created_at as news_current_date, u.username as requester_name FROM date_change_requests r JOIN news n ON r.news_id=n.id JOIN users u ON r.requested_by=u.id WHERE r.status='pending' ORDER BY r.created_at DESC")->fetchAll();
+                $reqList = $pdo->query("SELECT r.*, n.title as news_title, n.created_at as news_current_date, n.updated_at as news_current_updated, u.username as requester_name FROM date_change_requests r JOIN news n ON r.news_id=n.id JOIN users u ON r.requested_by=u.id WHERE r.status='pending' ORDER BY r.created_at DESC")->fetchAll();
             } catch (Exception $e) { $reqList = []; }
+            // ★ FIX (double title): same news + same type + same requested date & time shows ONCE —
+            // whoever sent it. A different date & time still gets its own row. Duplicate requesters
+            // are merged into the same row and their names shown together in "Requested By".
+            $__reqSeen = [];
+            $__reqDedup = [];
+            foreach ($reqList as $__reqRow) {
+                $__reqKey = $__reqRow['news_id'].'|'.($__reqRow['date_type'] ?: 'publish').'|'.$__reqRow['requested_date'];
+                if (!isset($__reqSeen[$__reqKey])) {
+                    $__reqSeen[$__reqKey] = true;
+                    $__reqRow['__extra_requesters'] = [];
+                    $__reqDedup[$__reqKey] = $__reqRow;
+                } else {
+                    $__reqDedup[$__reqKey]['__extra_requesters'][] = $__reqRow['requester_name'];
+                }
+            }
+            $reqList = array_values($__reqDedup);
             foreach ($reqList as $i => $req):
             ?>
                 <tr>
                     <td style="color:var(--muted);font-size:11px"><?= $i + 1 ?></td>
                     <td style="font-weight:600"><?= htmlspecialchars($req["news_title"]) ?></td>
-                    <td style="font-size:11px;color:var(--muted)"><?= !empty($req["news_current_date"]) ? date("d M Y, h:i A", strtotime($req["news_current_date"])) : '—' ?></td>
+                    <td style="font-size:11px"><span style="font-weight:600;color:<?= ($req["date_type"] ?? 'publish') === 'updated' ? '#d97706' : 'var(--blue)' ?>"><?= ($req["date_type"] ?? 'publish') === 'updated' ? 'Last Updated' : 'Publish Date' ?></span></td>
+                    <?php $reqCur = ($req["date_type"] ?? 'publish') === 'updated' ? $req["news_current_updated"] : $req["news_current_date"]; ?>
+                    <td style="font-size:11px;color:var(--muted)"><?= !empty($reqCur) ? date("d M Y, h:i A", strtotime($reqCur)) : '—' ?></td>
                     <td style="font-size:11px;color:var(--accent);font-weight:600"><?= date("d M Y, h:i A", strtotime($req["requested_date"])) ?></td>
-                    <td><?= htmlspecialchars($req["requester_name"]) ?></td>
+                    <td><?= htmlspecialchars($req["requester_name"]) ?><?= !empty($req['__extra_requesters']) ? ', ' . htmlspecialchars(implode(', ', $req['__extra_requesters'])) : '' ?></td>
                     <td>
                         <div class="tbl-actions">
                             <a href="?page=admin_dashboard&section=date_requests&approve=<?= $req['id'] ?>&token=<?= htmlspecialchars($_SESSION['csrf_token'] ?? '') ?>" class="tbl-btn tbl-btn-approve" title="Approve" style="color:var(--green)"><i class="fas fa-check"></i></a>
@@ -2145,7 +2239,7 @@ $__statCards = [
                     </td>
                 </tr>
             <?php endforeach; ?>
-            <?php if (empty($reqList)): ?><tr><td colspan="6"><div class="empty-state"><p>No pending date change requests.</p></div></td></tr><?php endif; ?>
+            <?php if (empty($reqList)): ?><tr><td colspan="7"><div class="empty-state"><p>No pending date change requests.</p></div></td></tr><?php endif; ?>
             </tbody>
         </table>
     </div>
@@ -2153,24 +2247,41 @@ $__statCards = [
 
 <!-- ★ Request history: approved/rejected decisions stay visible here (latest 10) -->
 <?php
-try { $reqHistory = $pdo->query("SELECT r.*, n.title as news_title, u.username as requester_name FROM date_change_requests r JOIN news n ON r.news_id=n.id JOIN users u ON r.requested_by=u.id WHERE r.status IN ('approved','rejected') ORDER BY r.created_at DESC LIMIT 10")->fetchAll(); } catch (Exception $e) { $reqHistory = []; }
+try { $reqHistory = $pdo->query("SELECT r.*, n.title as news_title, u.username as requester_name FROM date_change_requests r JOIN news n ON r.news_id=n.id JOIN users u ON r.requested_by=u.id WHERE r.status IN ('approved','rejected') ORDER BY r.created_at DESC LIMIT 30")->fetchAll(); } catch (Exception $e) { $reqHistory = []; }
+// ★ FIX (double title): history groups identical decisions too — same news + same type + same
+// requested date & time + same status shows once, with all requester names merged. The extra
+// LIMIT (30) keeps ~10 distinct rows visible after deduplication.
+$__histSeen = [];
+$__histDedup = [];
+foreach ($reqHistory as $__histRow) {
+    $__histKey = $__histRow['news_id'].'|'.($__histRow['date_type'] ?: 'publish').'|'.$__histRow['requested_date'].'|'.$__histRow['status'];
+    if (!isset($__histSeen[$__histKey])) {
+        $__histSeen[$__histKey] = true;
+        $__histRow['__extra_requesters'] = [];
+        $__histDedup[$__histKey] = $__histRow;
+    } else {
+        $__histDedup[$__histKey]['__extra_requesters'][] = $__histRow['requester_name'];
+    }
+}
+$reqHistory = array_slice(array_values($__histDedup), 0, 10);
 ?>
 <div class="panel" style="margin-top:14px">
     <div class="panel-header"><div class="panel-title"><i class="fas fa-history"></i> Recent Decisions</div></div>
     <div class="panel-body" style="padding:0">
         <table class="data-table">
-            <thead><tr><th>#</th><th>News Title</th><th>Requested Date</th><th>Requested By</th><th>Decision</th></tr></thead>
+            <thead><tr><th>#</th><th>News Title</th><th>Type</th><th>Requested Date</th><th>Requested By</th><th>Decision</th></tr></thead>
             <tbody>
             <?php foreach ($reqHistory as $i => $req): ?>
                 <tr>
                     <td style="color:var(--muted);font-size:11px"><?= $i + 1 ?></td>
                     <td style="font-weight:600"><?= htmlspecialchars($req["news_title"]) ?></td>
+                    <td style="font-size:11px"><span style="font-weight:600;color:<?= ($req["date_type"] ?? 'publish') === 'updated' ? '#d97706' : 'var(--blue)' ?>"><?= ($req["date_type"] ?? 'publish') === 'updated' ? 'Last Updated' : 'Publish Date' ?></span></td>
                     <td style="font-size:11px;color:var(--accent);font-weight:600"><?= date("d M Y, h:i A", strtotime($req["requested_date"])) ?></td>
-                    <td><?= htmlspecialchars($req["requester_name"]) ?></td>
+                    <td><?= htmlspecialchars($req["requester_name"]) ?><?= !empty($req['__extra_requesters']) ? ', ' . htmlspecialchars(implode(', ', $req['__extra_requesters'])) : '' ?></td>
                     <td><span class="status-badge status-<?= $req["status"] === "approved" ? "published" : "draft" ?>" style="<?= $req["status"] === "approved" ? "color:var(--green)" : "color:#dc2626" ?>"><i class="fas fa-<?= $req["status"] === "approved" ? "check" : "times" ?>"></i> <?= ucfirst($req["status"]) ?></span></td>
                 </tr>
             <?php endforeach; ?>
-            <?php if (empty($reqHistory)): ?><tr><td colspan="5"><div class="empty-state"><p>No approved/rejected requests yet.</p></div></td></tr><?php endif; ?>
+            <?php if (empty($reqHistory)): ?><tr><td colspan="6"><div class="empty-state"><p>No approved/rejected requests yet.</p></div></td></tr><?php endif; ?>
             </tbody>
         </table>
     </div>
@@ -2295,6 +2406,10 @@ try { $reqHistory = $pdo->query("SELECT r.*, n.title as news_title, u.username a
     <div class="form-hint">Super Admin can directly change the publish date.</div>
 </div>
 <?php else: // Other Users ?>
+<?php if ($section === "edit"): // ★ Publish-date CHANGE request is Edit-only. The add handler reads the
+        // "news_created_at" field directly (a first-time publish date needs no approval), but it never reads
+        // the "requested_date" request field — showing that in Add News would silently drop the user's input.
+        // The "Last Updated" change lives in Manage News rows. ?>
 <div class="form-group">
     <label class="form-label">Current Publish Date</label>
     <input type="datetime-local" class="form-input" value="<?= !empty($fD["created_at"]) ? date('Y-m-d\TH:i', strtotime($fD["created_at"])) : date('Y-m-d\TH:i') ?>" disabled>
@@ -2304,6 +2419,13 @@ try { $reqHistory = $pdo->query("SELECT r.*, n.title as news_title, u.username a
         <small class="form-hint">If you want to change the publish date, select the new date here. It will be sent to Super Admin for approval. Leave blank to keep current date.</small>
     </div>
 </div>
+<?php else: // Add News: the user sets the first publish date freely — approval applies only to later changes ?>
+<div class="form-group">
+    <label class="form-label">Publish Date & Time</label>
+    <input type="datetime-local" name="news_created_at" class="form-input" value="<?= date('Y-m-d\TH:i') ?>">
+    <div class="form-hint">Set the publish date when posting. Changing it later (in Edit News) requires Super Admin approval.</div>
+</div>
+<?php endif; ?>
 <?php endif; ?>
 
 <div class="form-row"><div class="form-group"><label class="form-label">Category</label><select name="category_id" class="form-select" id="catSelect"><option value="">— Select —</option><?php foreach ($categories as $c): ?><option value="<?= $c["id"] ?>" <?= ($fD["category_id"] == $c["id"]) ? 'selected' : '' ?>><?= htmlspecialchars($c["name"]) ?></option><?php endforeach; ?></select></div><div class="form-group"><label class="form-label">Subcategories</label><select name="subcategories[]" class="form-select" id="subCatSelect" multiple style="min-height:42px"><option value="">— Select Category First —</option></select><div class="form-hint">Ctrl+Click to select multiple</div></div></div>
@@ -2311,14 +2433,379 @@ try { $reqHistory = $pdo->query("SELECT r.*, n.title as news_title, u.username a
 <!-- YouTube Video Embed Input (Outside CKEditor) -->
 <div class="form-group" style="background: var(--bg); padding: 14px; border-radius: 10px; border: 2px dashed var(--border);">
     <label class="form-label" style="color: var(--accent);"><i class="fab fa-youtube" style="color:#FF0000;"></i> Insert YouTube Video</label>
-    <div style="display:flex; gap:10px; align-items:center;">
-        <input type="text" id="ytUrlInput" class="form-input" placeholder="YouTube ভিডিও লিংক এখানে দিন (যেমন: https://youtu.be/...)" style="flex:1;">
-        <button type="button" class="btn btn-primary" onclick="insertYoutubeToEditor()">
+    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+        <input type="text" id="ytUrlInput" class="form-input" placeholder="YouTube ভিডিও লিংক এখানে দিন (যেমন: https://youtu.be/...)" style="flex:1; min-width:200px;">
+        <select id="ytSizeSelect" class="form-select" style="flex:0 0 auto; width:auto; padding:8px 10px; font-size:13px; min-width:150px;">
+            <option value="560" selected>সাইজ: মাঝারি (560px)</option>
+            <option value="360">সাইজ: ছোট (360px)</option>
+            <option value="800">সাইজ: বড় (800px)</option>
+            <option value="1000">সাইজ: খুব বড় (1000px)</option>
+            <option value="auto">সাইজ: পূর্ণ প্রস্থ (100%)</option>
+        </select>
+        <button type="button" class="btn btn-primary" id="ytEmbedBtn" onclick="insertYoutubeToEditor()">
             <i class="fas fa-arrow-down-to-bracket"></i> Embed Video
         </button>
     </div>
-    <div class="form-hint" style="margin-top:6px;">টেক্সটের যেকোনো জায়গায় কার্সর রেখে এই বাটনে ক্লিক করুন।</div>
+    <div class="form-hint" style="margin-top:6px;">টেক্সটের যেকোনো জায়গায় কার্সর রেখে এই বাটনে ক্লিক করুন। উপরের "সাইজ" লিস্ট থেকে ছোট/বড় সাইজ বেছে নিলে ভিডিওটি সেই সাইজে বসে যাবে।</div>
+    <div id="ytSizeTools" style="margin-top:12px; padding-top:10px; border-top:1px dashed var(--border);">
+        <label class="form-label" style="font-size:12px; color: var(--accent);"><i class="fas fa-up-right-and-down-left-from-center"></i> এমবেড করা ভিডিও সিলেক্ট করে ছোট/বড় করুন</label>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <select id="ytVideoList" class="form-select" style="flex:1; min-width:180px; max-width:320px; padding:6px 8px; font-size:13px;"><option value="-1">— এডিটরে কোনো ভিডিও নেই —</option></select>
+            <button type="button" class="btn btn-sm btn-outline" data-ytsize="360" title="ভিডিও ছোট করুন (360px)">ছোট (Small)</button>
+            <button type="button" class="btn btn-sm btn-outline" data-ytsize="560" title="মাঝারি সাইজ (560px)">মাঝারি</button>
+            <button type="button" class="btn btn-sm btn-outline" data-ytsize="800" title="ভিডিও বড় করুন (800px)">বড় (Large)</button>
+            <button type="button" class="btn btn-sm btn-outline" data-ytsize="auto" title="পূর্ণ প্রস্থ (100%)">পূর্ণ প্রস্থ (100%)</button>
+            <span style="width:1px; height:24px; background:var(--border);"></span>
+            <button type="button" class="btn btn-sm btn-outline" data-ytsize="-60" title="একটু ছোট করুন (-60px)"><i class="fas fa-magnifying-glass-minus"></i></button>
+            <button type="button" class="btn btn-sm btn-outline" data-ytsize="60" title="একটু বড় করুন (+60px)"><i class="fas fa-magnifying-glass-plus"></i></button>
+            <button type="button" class="btn btn-sm btn-outline" data-ytsize="reset" title="সাইজ রিসেট করুন"><i class="fas fa-xmark"></i> রিসেট</button>
+        </div>
+        <div id="ytSelInfo" class="form-hint" style="margin-top:6px;">এডিটরের ভিডিওতে ক্লিক করুন, অথবা উপরের লিস্ট থেকে ভিডিও সিলেক্ট করে সাইজ বাটনে ক্লিক করুন।</div>
+    </div>
 </div>
+
+<script>
+/* ===== YouTube Video Size Tools: pick an already-embedded video and make it smaller / larger ===== */
+(function () {
+    var tools = document.getElementById('ytSizeTools');
+    if (!tools) return;
+    var listSel = document.getElementById('ytVideoList');
+    var info = document.getElementById('ytSelInfo');
+    var sizeSel = document.getElementById('ytSizeSelect');
+    var cur = null, hl = [], pendingSize = null;
+    var applied = (typeof WeakSet !== 'undefined') ? new WeakSet() : null;
+    var orig = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
+
+    function getRoot() { // works with CKEditor 5 (div editable) and CKEditor 4 (iframe body)
+        var scope = tools.closest('form') || document;
+        var el = scope.querySelector('.ck-editor__editable');
+        if (el) return el;
+        var fr = scope.querySelector('.cke_wysiwyg_frame');
+        if (fr && fr.contentDocument && fr.contentDocument.body) return fr.contentDocument.body;
+        el = document.querySelector('.ck-editor__editable');
+        if (el) return el;
+        fr = document.querySelector('.cke_wysiwyg_frame');
+        if (fr && fr.contentDocument && fr.contentDocument.body) return fr.contentDocument.body;
+        return null;
+    }
+
+    function urlOf(el) {
+        if (el.tagName === 'IFRAME') return el.getAttribute('src') || '';
+        var oe = (el.tagName === 'OEMBED') ? el : el.querySelector('oembed, iframe, [data-url]');
+        return oe ? (oe.getAttribute('url') || oe.getAttribute('src') || oe.getAttribute('data-url') || '') : (el.getAttribute('data-url') || el.getAttribute('url') || '');
+    }
+    function isYt(u) { return /youtu\.?be/i.test(u || ''); }
+
+    function findVideos() {
+        var root = getRoot();
+        if (!root) return [];
+        var els = root.querySelectorAll('iframe, figure.media, oembed, .media-embed');
+        var out = [];
+        for (var i = 0; i < els.length; i++) {
+            var el = els[i], skip = false;
+            if (el.tagName === 'IFRAME' && el.closest) { // avoid double-counting an iframe inside a media figure
+                if (el.closest('figure.media, .media-embed')) skip = true;
+            }
+            if (!skip) out.push(el);
+        }
+        return out;
+    }
+
+    function dispWidth(el) {
+        if (el.tagName === 'IFRAME') {
+            var outer = findOuter(el); // in wrapper mode the wrapper's width is the visible size
+            if (outer) el = outer.el;
+        }
+        if (el.style.width === '100%') return '100% (পূর্ণ প্রস্থ)';
+        var w = parseInt(el.style.width, 10) || parseInt(el.getAttribute('width'), 10);
+        return (w && w > 10) ? (w + 'px') : 'অটো';
+    }
+
+    function clearHl() {
+        for (var i = 0; i < hl.length; i++) { hl[i].style.outline = ''; hl[i].style.outlineOffset = ''; }
+        hl = [];
+    }
+
+    function updateInfo() {
+        if (!info) return;
+        if (cur) info.textContent = 'নির্বাচিত ভিডিও — বর্তমান প্রস্থ: ' + dispWidth(cur) + (isYt(urlOf(cur)) ? ' (YouTube)' : '') + '। সাইজ বাটনে ক্লিক করে ছোট/বড় করুন।';
+        else info.textContent = 'এডিটরের ভিডিওতে ক্লিক করুন, অথবা উপরের লিস্ট থেকে ভিডিও সিলেক্ট করে সাইজ বাটনে ক্লিক করুন।';
+    }
+
+    function refreshList() {
+        if (!listSel) return;
+        var vids = findVideos();
+        if (cur && vids.indexOf(cur) === -1) cur = null;
+        var selIdx = vids.indexOf(cur);
+        listSel.innerHTML = '';
+        var o0 = document.createElement('option');
+        o0.value = '-1';
+        o0.textContent = vids.length ? ('— ভিডিও সিলেক্ট করুন (' + vids.length + ' টি পাওয়া গেছে) —') : '— এডিটরে কোনো ভিডিও নেই —';
+        listSel.appendChild(o0);
+        vids.forEach(function (v, i) {
+            var o = document.createElement('option');
+            o.value = String(i);
+            o.textContent = 'ভিডিও ' + (i + 1) + (isYt(urlOf(v)) ? ' (YouTube)' : '') + ' — প্রস্থ: ' + dispWidth(v);
+            if (i === selIdx) o.selected = true;
+            listSel.appendChild(o);
+        });
+    }
+
+    function select(el, scroll) {
+        clearHl();
+        cur = el || null;
+        if (cur) {
+            stashOrig(cur);
+            sanitizeVideo(cur);
+            cur.style.outline = '3px solid #e11d48';
+            cur.style.outlineOffset = '2px';
+            hl.push(cur);
+            if (scroll && cur.scrollIntoView) { try { cur.scrollIntoView({ block: 'center' }); } catch (e) { cur.scrollIntoView(); } }
+        }
+        updateInfo();
+        refreshList();
+    }
+
+    // ---- layout helpers: resizing must never leave a broken gap between the video and the text below it ----
+
+    function findOuter(el, root) { // wrapper that owns the video's layout box (responsive trick / fixed height)
+        root = root || getRoot();
+        if (el.tagName !== 'IFRAME' || !root) return null;
+        var abs = /position\s*:\s*absolute/.test((el.getAttribute('style') || '').toLowerCase());
+        var p = el.parentElement, depth = 0;
+        while (p && p !== root && depth < 3) {
+            var tag = p.tagName;
+            if (tag !== 'DIV' && tag !== 'P' && tag !== 'SPAN' && tag !== 'FIGURE' && tag !== 'TD' && tag !== 'LI') break;
+            var st = (p.getAttribute('style') || '').toLowerCase();
+            var cls = (' ' + (p.className || '') + ' ').toLowerCase();
+            var hasOwn = st.length > 0 || cls.trim().length > 0;
+            if (abs && !hasOwn) { p = p.parentElement; depth++; continue; } // don't resize a plain paragraph
+            if (abs || /padding-(bottom|top)\s*:\s*[\d.]+%/.test(st) || /aspect-ratio\s*:/.test(st) ||
+                /embed-responsive|video-wrapper|video-container|fluid-width|video-responsive|ratio-box|aspect/.test(cls)) {
+                return { el: p, mode: 'responsive' };
+            }
+            if (/(^|;)\s*height\s*:/.test(st)) return { el: p, mode: 'fixed' };
+            p = p.parentElement; depth++;
+        }
+        return null;
+    }
+
+    function ratioOf(el) { // keep the embed's own shape when its width/height attrs say otherwise (default 16:9)
+        var w = parseInt(el.getAttribute('width'), 10), h = parseInt(el.getAttribute('height'), 10);
+        if (w > 0 && h > 0) { var r = h / w; if (r > 0.3 && r < 1.5) return r; }
+        return 9 / 16;
+    }
+
+    function stashOrig(el) { // remember the original markup so that "রিসেট" can restore it
+        if (!orig || orig.has(el)) return;
+        var o = { w: el.getAttribute('width'), h: el.getAttribute('height'), sw: el.style.width || '', sh: el.style.height || '', ww: null };
+        if (el.tagName === 'IFRAME') {
+            var outer = findOuter(el);
+            if (outer) o.ww = outer.el.getAttribute('style') || '';
+        }
+        orig.set(el, o);
+    }
+
+    function sanitizeVideo(el) { // strip leftovers (incl. from the earlier version) that break the spacing
+        el.style.removeProperty('outline');
+        el.style.removeProperty('outline-offset');
+        if (el.tagName !== 'IFRAME') { // figure.media / oembed (CKEditor 5): the editor draws its own preview
+            // box — forcing aspect-ratio/height on the figure leaves an empty gap under the video
+            el.style.removeProperty('aspect-ratio');
+            el.style.removeProperty('height');
+            return;
+        }
+        var root = getRoot();
+        var outer = root ? findOuter(el, root) : null;
+        if (outer) { // the wrapper owns the layout box — the iframe must fill it, anything else leaves a gap
+            el.style.width = '100%';
+            el.style.height = '100%';
+            el.style.aspectRatio = '';
+        }
+    }
+
+    function applySize(el, size) {
+        stashOrig(el);
+        sanitizeVideo(el);
+        var root = getRoot();
+        var px = (size === 'auto') ? 0 : Math.max(180, Math.min(1400, parseInt(size, 10) || 560));
+        var outer = (root && el.tagName === 'IFRAME') ? findOuter(el, root) : null;
+        if (outer) { // resize the WRAPPER (responsive padding trick / fixed-height box), iframe fills it
+            if (size === 'auto') {
+                outer.el.style.width = '100%';
+            } else {
+                if (outer.mode === 'fixed') {
+                    var r = outer.el.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) outer.el.style.height = Math.round(r.height / r.width * px) + 'px';
+                }
+                outer.el.style.width = px + 'px';
+            }
+            el.style.width = '100%';
+            el.style.height = '100%';
+            return;
+        }
+        if (el.tagName === 'IFRAME') { // standalone iframe: width + matching height, block-level so the
+            // text below always stays BELOW the video instead of wrapping up beside it
+            el.style.display = 'block';
+            if (size === 'auto') {
+                el.style.width = '100%';
+                el.style.aspectRatio = '16 / 9';
+                el.style.height = '';
+                el.removeAttribute('width');
+                el.removeAttribute('height');
+            } else {
+                var h = Math.round(px * ratioOf(el));
+                el.style.width = px + 'px';
+                el.style.height = h + 'px';
+                el.style.aspectRatio = '';
+                el.setAttribute('width', px);
+                el.setAttribute('height', h);
+            }
+            el.style.maxWidth = '100%';
+            return;
+        }
+        // figure.media / oembed (CKEditor 5): width only — no height/aspect-ratio, so no dead gap
+        el.style.width = (size === 'auto') ? '100%' : (px + 'px');
+        el.style.removeProperty('aspect-ratio');
+        el.style.removeProperty('height');
+        el.style.maxWidth = '100%';
+    }
+
+    function resetSize(el) {
+        var o = orig ? orig.get(el) : null;
+        var root = getRoot();
+        var outer = (root && el.tagName === 'IFRAME') ? findOuter(el, root) : null;
+        if (o) {
+            if (o.w === null) el.removeAttribute('width'); else el.setAttribute('width', o.w);
+            if (o.h === null) el.removeAttribute('height'); else el.setAttribute('height', o.h);
+            el.style.width = o.sw;
+            el.style.height = o.sh;
+            el.style.removeProperty('aspect-ratio');
+            el.style.removeProperty('max-width');
+            el.style.removeProperty('display');
+            if (outer && o.ww !== null) outer.el.setAttribute('style', o.ww);
+        } else {
+            el.style.removeProperty('width');
+            el.style.removeProperty('height');
+            el.style.removeProperty('aspect-ratio');
+            el.style.removeProperty('max-width');
+            el.style.removeProperty('display');
+            if (outer) outer.el.style.removeProperty('width');
+        }
+        sanitizeVideo(el);
+    }
+
+    function nudge(delta) {
+        var w;
+        if (cur.style.width === '100%') { try { w = Math.round(cur.getBoundingClientRect().width); } catch (e) { w = 560; } }
+        else w = parseInt(cur.style.width, 10) || parseInt(cur.getAttribute('width'), 10) || 560;
+        applySize(cur, w + delta);
+    }
+
+    function maybeApplyPending() { // auto-size the video that was just inserted
+        if (!pendingSize) return;
+        var vids = findVideos();
+        for (var i = vids.length - 1; i >= 0; i--) {
+            if (!applied || !applied.has(vids[i])) {
+                applySize(vids[i], pendingSize);
+                if (applied) applied.add(vids[i]);
+                select(vids[i], true);
+                pendingSize = null;
+                return;
+            }
+        }
+    }
+
+    function flashInfo(msg) {
+        if (!info) return;
+        info.textContent = msg;
+        info.style.color = '#e11d48';
+        setTimeout(function () { info.style.color = ''; updateInfo(); }, 2500);
+    }
+
+    // dropdown: select a video listed from the editor content
+    if (listSel) listSel.addEventListener('change', function () {
+        var i = parseInt(this.value, 10);
+        var vids = findVideos();
+        if (i >= 0 && i < vids.length) select(vids[i], true);
+        else select(null, false);
+    });
+
+    // size buttons
+    tools.addEventListener('click', function (e) {
+        var b = e.target && e.target.closest ? e.target.closest('[data-ytsize]') : null;
+        if (!b) return;
+        if (!cur) {
+            var vids = findVideos();
+            if (vids.length) select(vids[vids.length - 1], true);
+            else { flashInfo('প্রথমে ভিডিও সিলেক্ট করুন — এডিটরে ভিডিওতে ক্লিক করুন বা লিস্ট থেকে বেছে নিন।'); return; }
+        }
+        var s = b.getAttribute('data-ytsize');
+        if (s === 'reset') resetSize(cur);
+        else if (s === 'auto') applySize(cur, 'auto');
+        else if (s === '-60' || s === '60') nudge(parseInt(s, 10));
+        else applySize(cur, parseInt(s, 10));
+        updateInfo();
+        refreshList();
+    });
+
+    // clicking / double-clicking a video inside the editor selects it
+    function boot() {
+        var root = getRoot();
+        if (!root) return false;
+        if (!root.__ytTools) {
+            root.__ytTools = true;
+            try {
+                ['click', 'dblclick'].forEach(function (ev) {
+                    root.addEventListener(ev, function (e) {
+                        var t = e.target && e.target.closest ? e.target.closest('iframe, figure.media, oembed, .media-embed') : null;
+                        if (t) select(t, false);
+                    }, false);
+                });
+                if (typeof MutationObserver !== 'undefined') {
+                    new MutationObserver(function () { maybeApplyPending(); refreshList(); }).observe(root, { childList: true, subtree: true });
+                }
+            } catch (err) {}
+            findVideos().forEach(sanitizeVideo); // self-heal old markup that leaves a wrong gap under videos
+            refreshList();
+            updateInfo();
+        }
+        return true;
+    }
+    var tries = 0;
+    var bootIv = setInterval(function () {
+        tries++;
+        if (boot()) clearInterval(bootIv);
+        else if (tries > 40) { clearInterval(bootIv); if (info) info.textContent = 'সতর্কতা: CKEditor এখনো লোড হয়নি — এডিটর লোড হলে এই টুলগুলো কাজ করা শুরু করবে।'; }
+    }, 500);
+
+    // "Embed Video" clicked: mark existing videos as done, then auto-apply the chosen size to the new one
+    var embedBtn = document.getElementById('ytEmbedBtn');
+    if (embedBtn) embedBtn.addEventListener('click', function () {
+        if (applied) findVideos().forEach(function (v) { applied.add(v); });
+        pendingSize = sizeSel ? sizeSel.value : null;
+        var n = 0;
+        var iv = setInterval(function () {
+            n++;
+            maybeApplyPending();
+            refreshList();
+            if (pendingSize === null || n > 24) { clearInterval(iv); pendingSize = null; }
+        }, 150);
+    });
+
+    // before save: strip the red selection outline so it never gets saved into the article HTML
+    var form = tools.closest('form');
+    if (form) form.addEventListener('submit', function () {
+        clearHl();
+        var root = getRoot();
+        if (root) {
+            root.querySelectorAll('iframe, figure, oembed, div, p').forEach(function (el) {
+                if (el.style && el.style.outline) { el.style.outline = ''; el.style.outlineOffset = ''; }
+            });
+        }
+    }, true);
+})();
+</script>
 
 <!-- Facebook/Twitter/Instagram Video Link / Embed Code Input (Outside CKEditor) -->
 <div class="form-group" style="background: var(--bg); padding: 14px; border-radius: 10px; border: 2px dashed var(--border);">
@@ -2494,29 +2981,22 @@ if (tagPillsContainer) {
 <div class="admin-topbar"><h1><i class="fas fa-newspaper" style="color:var(--accent)"></i> Manage News</h1><div class="topbar-actions"><?php if (hasPerm('add_news')): ?><a href="?page=admin_dashboard&section=add" class="topbar-btn topbar-btn-primary"><i class="fas fa-plus"></i> Add News</a><?php endif; ?></div></div>
 <?php if ($manageSuccess): ?><div class="alert alert-success"><i class="fas fa-check-circle"></i> <?= $manageSuccess ?></div><?php endif; ?>
 <?php if ($manageError): ?><div class="alert alert-error"><i class="fas fa-exclamation-triangle"></i> <?= $manageError ?></div><?php endif; ?>
-<?php if ($editDateData): // ★ Last Updated quick-edit panel (Super Admin) ?>
-<div class="panel" style="border-left:5px solid var(--blue);margin-bottom:14px">
-<div class="panel-header"><div class="panel-title"><i class="fas fa-calendar-day"></i> Edit "Last Updated" Date</div><a href="?page=admin_dashboard&section=manage&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="btn btn-sm btn-outline"><i class="fas fa-times"></i> Cancel</a></div>
-<div class="panel-body">
-<form method="POST" style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
-    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>">
-    <input type="hidden" name="date_action" value="update_updated_at">
-    <input type="hidden" name="date_news_id" value="<?= (int)$editDateData["id"] ?>">
-    <div class="form-group" style="margin:0;flex:1;min-width:220px">
-        <label class="form-label"><?= htmlspecialchars($editDateData["title"]) ?> <span style="color:var(--muted);font-weight:400;font-size:11px">(#<?= (int)$editDateData["id"] ?>)</span></label>
-        <input type="datetime-local" name="date_updated_at" class="form-input" value="<?= !empty($editDateData["updated_at"]) ? date('Y-m-d\TH:i', strtotime($editDateData["updated_at"])) : date('Y-m-d\TH:i') ?>" required>
-        <div class="form-hint">Only the "Last Updated" column changes — the Publish Date stays untouched.</div>
-    </div>
-    <button type="submit" class="btn btn-primary"><i class="fas fa-save"></i> Save Date</button>
-</form>
-</div></div>
-<?php endif; ?>
 <div class="panel"><div class="panel-header">
 <div class="filter-tabs"><?php foreach (["all"=>"All","published"=>"Published","draft"=>"Draft","featured"=>"Featured"] as $f => $l): ?><a href="?page=admin_dashboard&section=manage&filter=<?= $f ?>" class="filter-tab <?= $manageFilter === $f ? 'active' : '' ?>"><?= $l ?></a><?php endforeach; ?></div>
 <form method="GET" style="display:flex;gap:6px"><input type="hidden" name="page" value="admin_dashboard"><input type="hidden" name="section" value="manage"><input type="hidden" name="filter" value="<?= $manageFilter ?>"><input type="text" name="sq" class="form-input" style="width:200px;padding:6px 10px;font-size:12px" placeholder="Search..." value="<?= htmlspecialchars($manageSearch) ?>"><button type="submit" class="btn btn-sm btn-outline"><i class="fas fa-search"></i></button></form>
 </div><div class="panel-body" style="padding:0"><table class="data-table"><thead><tr><th>ID</th><th>Title</th><th>Category</th><th>Status</th><th>Publish Date & Time</th><th>Last Updated</th><th>Action</th></tr></thead><tbody>
 <?php foreach ($manageNews as $mn): ?>
-<tr><td style="color:var(--muted);font-size:11px"><?= $mn["id"] ?></td><td><div style="display:flex;align-items:center;gap:8px"><?php if (!empty($mn["image"])): ?><img src="<?= htmlspecialchars($mn["image"]) ?>" class="img-thumb" alt=""><?php endif; ?><div class="tbl-title"><?= htmlspecialchars($mn["title"]) ?></div></div></td><td style="font-size:12px"><?= htmlspecialchars($mn["category_name"] ?? "—") ?></td><td><span class="status-badge status-<?= $mn["status"] ?>"><i class="fas fa-circle"></i> <?= $mn["status"] === "published" ? "Published" : "Draft" ?></span></td><td style="font-size:11px;color:var(--muted);white-space:nowrap"><?= !empty($mn["created_at"]) ? date("d M Y, h:i A", strtotime($mn["created_at"])) : '—' ?></td><td style="font-size:11px;color:var(--blue);white-space:nowrap"><?= !empty($mn["updated_at"]) ? date("d M Y, h:i A", strtotime($mn["updated_at"])) : '—' ?></td><td><div class="tbl-actions"><?php if ($currentUserPerms === null): ?><a href="?page=admin_dashboard&section=manage&editdate=<?= $mn["id"] ?>&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="tbl-btn" title="Edit Last Updated date" style="color:var(--blue)"><i class="fas fa-calendar-day"></i></a><?php endif; ?><a href="?page=admin_dashboard&section=edit&id=<?= $mn["id"] ?>" class="tbl-btn tbl-btn-edit"><i class="fas fa-pen"></i></a><a href="?page=admin_dashboard&section=manage&toggle=<?= $mn["id"] ?>&ttoken=<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="tbl-btn tbl-btn-toggle"><i class="fas fa-<?= $mn["status"] === 'published' ? 'eye-slash' : 'eye' ?>"></i></a><a href="?page=admin_dashboard&section=manage&delete=<?= $mn["id"] ?>&dtoken=<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="tbl-btn tbl-btn-delete" onclick="return confirm('Are you sure you want to delete?')"><i class="fas fa-trash"></i></a></div></td></tr>
+<tr><td style="color:var(--muted);font-size:11px"><?= $mn["id"] ?></td><td><div style="display:flex;align-items:center;gap:8px"><?php if (!empty($mn["image"])): ?><img src="<?= htmlspecialchars($mn["image"]) ?>" class="img-thumb" alt=""><?php endif; ?><div class="tbl-title"><?= htmlspecialchars($mn["title"]) ?></div></div></td><td style="font-size:12px"><?= htmlspecialchars($mn["category_name"] ?? "—") ?></td><td><span class="status-badge status-<?= $mn["status"] ?>"><i class="fas fa-circle"></i> <?= $mn["status"] === "published" ? "Published" : "Draft" ?></span></td><td style="font-size:11px;color:var(--muted);white-space:nowrap"><?= !empty($mn["created_at"]) ? date("d M Y, h:i A", strtotime($mn["created_at"])) : '—' ?></td><td style="font-size:11px;white-space:nowrap">
+<span id="dwrap-<?= $mn["id"] ?>" style="display:inline-flex;align-items:center;gap:4px"><span id="du-<?= $mn["id"] ?>" style="color:<?= !empty($mn["updated_at_manual"]) ? '#d97706' : 'var(--blue)' ?>"<?= !empty($mn["updated_at_manual"]) ? ' title="Set manually — automatic saves will not change it"' : '' ?>><?= !empty($mn["updated_at"]) ? date("d M Y, h:i A", strtotime($mn["updated_at"])) : '—' ?></span><a href="javascript:void(0)" id="dbtn-<?= $mn["id"] ?>" onclick="toggleDateEdit(<?= $mn["id"] ?>)" class="tbl-btn" title="<?= $currentUserPerms === null ? 'Change Last Updated date' : 'Request Last Updated date change (needs Super Admin approval)' ?>" style="color:var(--blue)"><i class="fas fa-calendar-day"></i></a></span>
+<form method="POST" id="dform-<?= $mn["id"] ?>" style="display:none;gap:4px;align-items:center" action="?page=admin_dashboard&section=manage&filter=<?= htmlspecialchars($manageFilter) ?>&p=<?= $currentPage ?>&sq=<?= urlencode($manageSearch) ?>">
+<input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>">
+<input type="hidden" name="date_action" value="update_updated_at">
+<input type="hidden" name="date_news_id" value="<?= (int)$mn["id"] ?>">
+<input type="datetime-local" name="date_updated_at" class="form-input" style="width:170px;padding:3px 6px;font-size:11px" value="<?= !empty($mn["updated_at"]) ? date('Y-m-d\TH:i', strtotime($mn["updated_at"])) : (!empty($mn["created_at"]) ? date('Y-m-d\TH:i', strtotime($mn["created_at"])) : date('Y-m-d\TH:i')) ?>" required>
+<button type="submit" class="tbl-btn" title="Save date" style="color:var(--green)"><i class="fas fa-check"></i></button>
+<button type="button" class="tbl-btn" onclick="toggleDateEdit(<?= $mn["id"] ?>)" title="Cancel" style="color:#dc2626"><i class="fas fa-times"></i></button>
+</form>
+</td><td><div class="tbl-actions"><a href="?page=admin_dashboard&section=edit&id=<?= $mn["id"] ?>" class="tbl-btn tbl-btn-edit"><i class="fas fa-pen"></i></a><a href="?page=admin_dashboard&section=manage&toggle=<?= $mn["id"] ?>&ttoken=<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="tbl-btn tbl-btn-toggle"><i class="fas fa-<?= $mn["status"] === 'published' ? 'eye-slash' : 'eye' ?>"></i></a><a href="?page=admin_dashboard&section=manage&delete=<?= $mn["id"] ?>&dtoken=<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>&filter=<?= $manageFilter ?>&p=<?= $currentPage ?>" class="tbl-btn tbl-btn-delete" onclick="return confirm('Are you sure you want to delete?')"><i class="fas fa-trash"></i></a></div></td></tr>
 <?php endforeach; ?>
 <?php if (empty($manageNews)): ?><tr><td colspan="7"><div class="empty-state"><i class="fas fa-inbox"></i><p>No news found</p></div></td></tr><?php endif; ?>
 </tbody></table></div>
@@ -2526,6 +3006,18 @@ if (tagPillsContainer) {
 <?php for ($p = max(1, $currentPage - 2); $p <= min($totalPages, $currentPage + 2); $p++): ?><a href="?page=admin_dashboard&section=manage&filter=<?= $manageFilter ?>&p=<?= $p ?>" class="pagination-btn <?= $p === $currentPage ? 'active' : '' ?>"><?= $p ?></a><?php endfor; ?>
 <?php if ($currentPage < $totalPages): ?><a href="?page=admin_dashboard&section=manage&filter=<?= $manageFilter ?>&p=<?= $currentPage + 1 ?>" class="pagination-btn"><i class="fas fa-chevron-right"></i></a><?php endif; ?>
 </div></div><?php endif; ?></div>
+<script>
+// ★ Inline "Last Updated" editor (Manage News): clicking the calendar icon swaps the date text for a
+// datetime input right inside the row — no separate panel or field section anywhere.
+function toggleDateEdit(id){
+    var w = document.getElementById('dwrap-' + id), f = document.getElementById('dform-' + id);
+    if (!w || !f) return;
+    var open = (f.style.display === 'none' || f.style.display === '');
+    w.style.display = open ? 'none' : 'inline-flex';
+    f.style.display = open ? 'inline-flex' : 'none';
+    if (open) { var inp = f.querySelector('input[type=datetime-local]'); if (inp) inp.focus(); }
+}
+</script>
 
 <?php elseif ($section === "categories" && hasPerm('categories')): ?>
 <div class="admin-topbar"><h1><i class="fas fa-folder-tree" style="color:var(--blue)"></i> Categories & Subcategories</h1></div>
@@ -4143,19 +4635,20 @@ $browserIcons = [
     if ($__datePopup) $_SESSION['date_popup_seen'] = $pendingDateRequestsCount;
 ?>
 <?php if ($__datePopup): ?>
-<script>
-(function(){
-    var count = <?= (int)$pendingDateRequestsCount ?>;
-    var go = confirm(
-        '📅 Date Change Approval Required!\n\n' +
-        'A user requested a publish-date change on ' + count + ' news item' + (count > 1 ? 's' : '') + '.\n\n' +
-        'Click OK to review and approve/reject now,\nor Cancel to stay here.'
-    );
-    if (go) {
-        window.location.href = '?page=admin_dashboard&section=date_requests';
-    }
-})();
-</script>
+<!-- ★ Clickable popup notification: "Review Requests" takes Super Admin straight to the Date Requests
+     section ("Later" dismisses). A styled in-page card instead of a native confirm() dialog — native
+     dialogs get suppressed/blocked by some mobile in-app browsers, which would break the navigation. -->
+<div id="dateReqOverlay" style="position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;z-index:9999">
+    <div style="background:#fff;border-radius:14px;padding:22px;max-width:380px;width:calc(100% - 32px);text-align:center;box-shadow:0 12px 40px rgba(0,0,0,.3)">
+        <div style="font-size:36px;line-height:1">📅</div>
+        <h3 style="margin:10px 0 6px;font-size:16px;color:#1f2937">Date Change Approval Required!</h3>
+        <p style="margin:0 0 16px;font-size:13px;color:#6b7280;line-height:1.5">A user requested a date change (Publish Date or Last Updated) on <strong style="color:#1f2937"><?= (int)$pendingDateRequestsCount ?> news item<?= $pendingDateRequestsCount > 1 ? 's' : '' ?></strong>.</p>
+        <div style="display:flex;gap:8px">
+            <button onclick="window.location.href='?page=admin_dashboard&section=date_requests'" style="flex:1;padding:9px 10px;border:none;border-radius:8px;background:var(--green);color:#fff;font-weight:700;font-size:13px;cursor:pointer">Review Requests</button>
+            <button onclick="this.closest('#dateReqOverlay').remove()" style="flex:1;padding:9px 10px;border:1px solid #d1d5db;border-radius:8px;background:#fff;color:#374151;font-weight:600;font-size:13px;cursor:pointer">Later</button>
+        </div>
+    </div>
+</div>
 <?php endif; ?>
 <?php endif; ?>
 

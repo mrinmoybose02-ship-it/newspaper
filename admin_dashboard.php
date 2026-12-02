@@ -2846,32 +2846,6 @@ $reqHistory = array_slice(array_values($__histDedup), 0, 10);
     <div class="form-hint" style="margin-top:6px;">টেক্সটের যেকোনো জায়গায় কার্সর রেখে এই বাটনে ক্লিক করুন। ভিডিও লিংক অথবা Instagram/Facebook/Twitter এর পুরো Embed Code — যেকোনোটি দিলেই কাজ করবে।</div>
 </div>
 
-<!-- Custom Image Alignment Toolbar (Outside CKEditor) -->
-<div id="imgAlignToolbar" class="form-group" style="display: none; background: var(--bg); padding: 12px 14px; border-radius: 10px; border: 2px solid var(--accent); margin-bottom: 14px; align-items: center; gap: 6px; flex-wrap: wrap;">
-    <span style="font-size: 13px; font-weight: 700; margin-right: 10px; color: var(--accent);"><i class="fas fa-image"></i> Picture Tools:</span>
-    
-    <button type="button" class="btn btn-sm btn-outline" onclick="alignImg('left')" title="Align Left"><i class="fas fa-align-left"></i></button>
-    <button type="button" class="btn btn-sm btn-outline" onclick="alignImg('center')" title="Align Center"><i class="fas fa-align-center"></i></button>
-    <button type="button" class="btn btn-sm btn-outline" onclick="alignImg('right')" title="Align Right"><i class="fas fa-align-right"></i></button>
-    
-    <div style="width: 1px; height: 24px; background: var(--border); margin: 0 5px;"></div>
-    
-    <button type="button" class="btn btn-sm btn-outline" onclick="alignImg('top')" title="Align Top"><i class="fas fa-arrow-up"></i></button>
-    <button type="button" class="btn btn-sm btn-outline" onclick="alignImg('middle')" title="Align Middle"><i class="fas fa-arrows-up-down"></i></button>
-    <button type="button" class="btn btn-sm btn-outline" onclick="alignImg('bottom')" title="Align Bottom"><i class="fas fa-arrow-down"></i></button>
-    
-    <div style="width: 1px; height: 24px; background: var(--border); margin: 0 5px;"></div>
-    
-    <button type="button" class="btn btn-sm btn-outline" onclick="alignImg('zoomin')" title="Zoom In"><i class="fas fa-magnifying-glass-plus"></i></button>
-    <button type="button" class="btn btn-sm btn-outline" onclick="alignImg('zoomout')" title="Zoom Out"><i class="fas fa-magnifying-glass-minus"></i></button>
-    
-    <div style="width: 1px; height: 24px; background: var(--border); margin: 0 5px;"></div>
-    
-    <button type="button" class="btn btn-sm btn-outline" onclick="alignImg('drag')" title="Toggle Drag Mode"><i class="fas fa-up-down-left-right"></i></button>
-    
-    <button type="button" class="btn btn-sm btn-outline" onclick="alignImg('none')" title="Clear Formatting"><i class="fas fa-xmark"></i></button>
-</div>
-
 <div class="form-group"><label class="form-label">Content <span style="color:var(--accent)">*</span></label><textarea name="content" id="editor1" rows="12" class="form-input" style="height:400px" required><?= htmlspecialchars($fD["content"]) ?></textarea></div>
 
 <div class="form-group" id="igEmbedPanelWrap" style="display:none">

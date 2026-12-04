@@ -2095,6 +2095,8 @@ if (!empty($currentSiteLogo)) {
             <div class="season">ঋতু: <?php echo $todayBengali['season_bn']; ?></div>
         </div>
         <div class="topbar-actions">
+            <!-- ★ v1.1 Voice/TTS Link — শুধু লিংক, TTS কোড আলাদা tts.php ফাইলে -->
+            <a href="tts.php" target="_blank" rel="noopener" class="topbar-btn topbar-btn-outline" title="Text to Speech — টেক্সট থেকে কথা (tts.php)"><i class="fas fa-volume-high"></i> Voice / TTS</a>
             <a href="https://songbadsongolon.infinityfree.me/?" target="_blank" class="topbar-btn topbar-btn-outline"><i class="fas fa-globe"></i> Newspaper Portal</a>
             <?php if (hasPerm('add_news')): ?><a href="?page=admin_dashboard&section=add" class="topbar-btn topbar-btn-primary"><i class="fas fa-plus"></i> Add News</a><?php endif; ?>
         </div>
@@ -2845,6 +2847,149 @@ $reqHistory = array_slice(array_values($__histDedup), 0, 10);
     </div>
     <div class="form-hint" style="margin-top:6px;">টেক্সটের যেকোনো জায়গায় কার্সর রেখে এই বাটনে ক্লিক করুন। ভিডিও লিংক অথবা Instagram/Facebook/Twitter এর পুরো Embed Code — যেকোনোটি দিলেই কাজ করবে।</div>
 </div>
+<script>
+/* ===== Facebook video link fixer (add-on for admin_dashboard.php) =====
+   The "Insert Facebook / Twitter / Instagram Video" input used to hand Facebook
+   whatever was pasted (fb.watch short links, /share/v/ links, story.php permalinks,
+   embed codes with double-encoded hrefs). Facebook's video plugin answers those with
+   "Video unavailable". This add-on intercepts the Embed button BEFORE the original
+   handler runs and converts every known Facebook URL shape into a proper
+   plugins/video.php iframe with the canonical URL, so Facebook can actually play it.
+   Instagram / Twitter inputs are passed through untouched. */
+(function(){
+    var input = document.getElementById('socialVideoUrlInput');
+    var btn = document.querySelector('button[onclick*="insertSocialVideoToEditor"]');
+    if (!input || !btn || btn.dataset.fbFixWired) return;
+    btn.dataset.fbFixWired = '1';
+
+    var group = input.closest('.form-group');
+    var hintEl = group ? group.querySelector('.form-hint') : null;
+    var hintOrig = hintEl ? hintEl.innerHTML : '';
+    var hintTimer = null;
+    var busy = false;
+
+    function hint(msg, bad) {
+        if (!hintEl) return;
+        hintEl.innerHTML = msg;
+        hintEl.style.color = bad ? '#dc2626' : '';
+        if (hintTimer) clearTimeout(hintTimer);
+        if (bad) hintTimer = setTimeout(function () {
+            hintEl.innerHTML = hintOrig; hintEl.style.color = '';
+        }, 12000);
+    }
+
+    var TRACKING = ['mibextid','rdid','__cft__','__cnloc','fb_comment_id','comment_id','ref',
+                    'refsrc','hc_ref','__tn__','notif_id','notif_t','av','eid','paipv','source',
+                    'extid','_rdr','checkpoint','share_url'];
+    function cleanUrl(u) {
+        try {
+            var url = new URL(u);
+            TRACKING.forEach(function (k) { url.searchParams.delete(k); });
+            return url.toString();
+        } catch (e) { return u; }
+    }
+    function vidOf(u) {
+        var m = u.match(/\/videos\/(?:[^\/\s"']+\/)?(\d{6,})/) ||
+                u.match(/\/watch\/?\?v=(\d{6,})/) ||
+                u.match(/\/reel\/(\d{6,})/) ||
+                u.match(/\/live\/(\d{6,})/) ||
+                u.match(/[?&]v=(\d{6,})/);
+        return m ? m[1] : null;
+    }
+    function isReel(u) { return /\/reel\/\d{6,}/.test(u); }
+    function canonicalFor(u, id) {
+        return isReel(u) ? 'https://www.facebook.com/reel/' + id
+                         : 'https://www.facebook.com/watch/?v=' + id;
+    }
+    function iframeFor(href, w, h) {
+        w = w || 560; h = h || 315;
+        return '<iframe src="https://www.facebook.com/plugins/video.php?width=' + w +
+               '&height=' + h + '&show_text=false&href=' + encodeURIComponent(href) +
+               '" width="' + w + '" height="' + h +
+               '" style="border:none;overflow:hidden;max-width:100%" scrolling="no" frameborder="0"' +
+               ' allowfullscreen="true" allow="autoplay; clipboard-write; encrypted-media; picture-in-picture; web-share"' +
+               ' title="Facebook video" loading="lazy"></iframe>';
+    }
+    function csrf() {
+        var el = document.querySelector('input[name="csrf_token"]');
+        return el ? el.value : '';
+    }
+    function viaServer(u) {
+        return fetch('fb_resolve.php?url=' + encodeURIComponent(u) + '&t=' + encodeURIComponent(csrf()),
+                     { credentials: 'same-origin' })
+            .then(function (r) { return r.json(); })
+            .then(function (d) {
+                if (d && d.ok && d.iframe) return d.iframe;
+                throw new Error('resolve');
+            });
+    }
+    function shortLinkError() {
+        return '<b>এই লিংকটি এমবেড করা গেল না।</b> fb.watch বা share লিংক সরাসরি এমবেড করা যায় না — ' +
+               'ভিডিওটি খুলে ব্রাউজারের অ্যাড্রেস বার থেকে পুরো লিংক কপি করুন ' +
+               '(facebook.com/watch?v=… বা facebook.com/পেজ-নাম/videos/…)। ' +
+               'ভিডিওটি Public কিনা নিশ্চিত করুন।<br>' +
+               '<span style="font-size:11px">Couldn\'t embed this link: fb.watch / share links can\'t be embedded directly. ' +
+               'Open the video on facebook.com, copy the full URL from the address bar and paste it here. ' +
+               'Also make sure the video is Public — private, restricted or deleted videos can never be embedded.</span>';
+    }
+    function fbNormalize(raw) {
+        raw = (raw || '').trim();
+        var isEmbedCode = /<(iframe|div|blockquote)\b/i.test(raw);
+        var url = raw;
+        if (isEmbedCode) {
+            var m = raw.match(/(?:data-href|href|src)\s*=\s*["\']([^"\']+)["\']/i);
+            if (!m) return Promise.resolve(raw); /* unrelated embed code — leave untouched */
+            url = m[1];
+            var ph = url.match(/plugins\/video\.php\?[^"\']*?href=([^&"']+)/);
+            if (ph) { try { url = decodeURIComponent(ph[1]); } catch (e) {} }
+        }
+        if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+        if (!/facebook\.com|fb\.watch/i.test(url)) return Promise.resolve(raw); /* IG / Twitter — not ours */
+        url = cleanUrl(url);
+        var decoded = url;
+        try { decoded = decodeURIComponent(url); } catch (e) {}
+        var id = vidOf(url) || vidOf(decoded);
+        if (id) return Promise.resolve(iframeFor(canonicalFor(url, id)));
+        /* no numeric ID (fb.watch, /share/v/, story.php, login link) — resolve server-side */
+        return viaServer(url).catch(function () { throw new Error('shortlink'); });
+    }
+
+    function intercept(e) {
+        var t = e.target;
+        var isBtn = t && (t === btn || (t.closest && t.closest('button[onclick*="insertSocialVideoToEditor"]')));
+        var isEnter = e.type === 'keydown' && e.key === 'Enter' && document.activeElement === input;
+        if (!isBtn && !isEnter) return;
+        var v = (input.value || '').trim();
+        if (!v) return; /* empty — let the original handler show its own message */
+        if (!/facebook\.com|fb\.watch|plugins\/video\.php|class=["\']fb-video/i.test(v)) return; /* IG / Twitter / other */
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (busy) return;
+        busy = true;
+        hint('লিংক প্রসেস হচ্ছে… / Processing link…');
+        fbNormalize(v).then(function (fixed) {
+            input.value = fixed;
+            hint('Facebook ভিডিওর এমবেড কোড তৈরি হয়েছে — এডিটরে বসানো হচ্ছে…', false);
+            if (typeof window.insertSocialVideoToEditor === 'function') {
+                window.insertSocialVideoToEditor();
+            } else {
+                hint('এমবেড কোড তৈরি হয়েছে — এটি কপি করে এডিটরে পেস্ট করুন। / Embed code ready — paste it into the editor.', false);
+            }
+            busy = false;
+        }).catch(function () {
+            busy = false;
+            hint(shortLinkError(), true);
+        });
+    }
+    /* capture phase on document: runs BEFORE the inline onclick attribute handler,
+       so the raw (broken) link never reaches the original insert logic */
+    document.addEventListener('click', intercept, true);
+    document.addEventListener('keydown', intercept, true);
+
+    /* exposed for debugging / automated tests */
+    window.__fbNormalize = fbNormalize;
+})();
+</script>
 
 <div class="form-group"><label class="form-label">Content <span style="color:var(--accent)">*</span></label><textarea name="content" id="editor1" rows="12" class="form-input" style="height:400px" required><?= htmlspecialchars($fD["content"]) ?></textarea></div>
 

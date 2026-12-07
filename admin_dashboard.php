@@ -2095,8 +2095,6 @@ if (!empty($currentSiteLogo)) {
             <div class="season">ঋতু: <?php echo $todayBengali['season_bn']; ?></div>
         </div>
         <div class="topbar-actions">
-            <!-- ★ v1.1 Voice/TTS Link — শুধু লিংক, TTS কোড আলাদা tts.php ফাইলে -->
-            <a href="tts.php" target="_blank" rel="noopener" class="topbar-btn topbar-btn-outline" title="Text to Speech — টেক্সট থেকে কথা (tts.php)"><i class="fas fa-volume-high"></i> Voice / TTS</a>
             <a href="https://songbadsongolon.infinityfree.me/?" target="_blank" class="topbar-btn topbar-btn-outline"><i class="fas fa-globe"></i> Newspaper Portal</a>
             <?php if (hasPerm('add_news')): ?><a href="?page=admin_dashboard&section=add" class="topbar-btn topbar-btn-primary"><i class="fas fa-plus"></i> Add News</a><?php endif; ?>
         </div>

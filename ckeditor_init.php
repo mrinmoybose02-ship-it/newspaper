@@ -260,6 +260,883 @@ if (typeof CKEDITOR !== 'undefined') {
         editor.insertHtml(html);
     }
 
+    // ============================================================
+    // ★ YOUTUBE VIDEO EMBED (নতুন) — টুলবারে "Insert YouTube Video" বাটন
+    // Image / ComputerUpload / PdfUpload-এর ঠিক পাশে লাল প্লে-বাটন। ক্লিক
+    // করলেই ছোট্ট ভাসমান প্যানেল খুলবে — সেখানে YouTube লিংক পেস্ট করে
+    // সাইজ বেছে "Embed Video" চাপলেই কার্সরের জায়গায় ভিডিও বসে যাবে।
+    //
+    // কোন কোন লিংক কাজ করবে:
+    //   https://www.youtube.com/watch?v=VIDEO_ID   (সাধারণ শেয়ার লিংক)
+    //   https://youtu.be/VIDEO_ID                  (Share বাটনের ছোট লিংক)
+    //   https://www.youtube.com/shorts/VIDEO_ID    (Shorts ভিডিও)
+    //   https://www.youtube.com/embed/VIDEO_ID     (আগে থেকে embed করা লিংক)
+    //   শুধু ১১-অক্ষরের VIDEO ID লিখলেও চলবে; iframe-এর embed code পেস্ট
+    //   করলেও সেটা থেকে ID ধরা পড়বে।
+    // লিংকে t=90 / t=1m30s থাকলে ভিডিও ওই সময় থেকে শুরু হবে।
+    //
+    // বসানো ভিডিওর HTML উপরের পুরনো বারের (ytUrlInput) মতোই responsive 16:9
+    // wrapper — তাই editor-এর ভেতরের ভিডিও ঠিক করার স্ক্রিপ্ট (sandbox
+    // সরানো ইত্যাদি) আর সাইটের frontend — সব জায়গায় একইভাবে কাজ করবে।
+    // ============================================================
+    CKEDITOR.plugins.add('ytvideo', {
+        init: function (editor) {
+            editor.addCommand('insertYoutubeVideo', {
+                exec: function (ed) { if (window.__ytPopup) window.__ytPopup.show(ed); }
+            });
+            editor.ui.addButton('YtVideo', {
+                label: 'YouTube ভিডিও এমবেড — YouTube লিংক দিয়ে আর্টিকেলে ভিডিও বসান',
+                command: 'insertYoutubeVideo',
+                // "flash" = CKEditor-এর বিল্ট-ইন আইকন (fallback); নিচের CSS সেটাকে
+                // ঢেকে লাল YouTube-স্টাইল প্লে-বাটন এঁকে দেয় — আলাদা আইকন ফাইল লাগে না
+                icon: 'flash'
+            });
+        }
+    });
+
+    // টুলবার বাটনের আইকন — কোনো ছবি ফাইল ছাড়াই CSS দিয়ে আঁকা লাল গোলাকার
+    // চৌকোর ভেতরে সাদা প্লে-ত্রিভুজ (YouTube-এর মতো দেখতে)
+    (function () {
+        if (document.getElementById('__ckYtIconStyle')) return;
+        var st = document.createElement('style');
+        st.id = '__ckYtIconStyle';
+        st.textContent =
+            '.cke_button__ytvideo .cke_button_icon{background-image:none !important;background-color:#d01f1f !important;border-radius:4px;position:relative;}' +
+            '.cke_button__ytvideo .cke_button_icon::after{content:"";position:absolute;left:50%;top:50%;pointer-events:none;-webkit-transform:translate(-20%,-50%);transform:translate(-20%,-50%);width:0;height:0;border-left:6px solid #fff;border-top:4px solid transparent;border-bottom:4px solid transparent;}';
+        (document.head || document.getElementsByTagName('head')[0]).appendChild(st);
+    })();
+
+    // ============================================================
+    // ★ "Insert YouTube Video" ভাসমান প্যানেল — লিংক ইনপুট + সাইজ ড্রপডাউন +
+    // Embed Video বাটন + লাইভ থাম্বনেইল প্রিভিউ। Picture Tools প্যানেলের মতোই:
+    // হেডার ধরে টেনে সরানো যায়, বাইরে ক্লিক বা Esc চাপলে বন্ধ হয়।
+    // ============================================================
+    window.__ytPopup = (function () {
+        var panel = null, headEl = null, closeBtn = null, urlIn = null, sizeSel = null,
+            embedBtn = null, hintEl = null, prevBox = null, prevImg = null;
+        var curEditor = null, moved = false;
+
+        function setHint(msg) { if (hintEl) hintEl.textContent = msg; }
+
+        function defaultHint() {
+            return 'watch?v=, youtu.be, shorts — সব ধরনের YouTube লিংক চলবে (t=1m30s থাকলে ভিডিও ওই সময় থেকে শুরু হবে)। ভিডিও 16:9 অনুপাতে বসবে এবং মোবাইলে স্ক্রিনের ভেতরে থাকবে। বসানোর পর ভিডিওটিতে ক্লিক করলেই Video Tools প্যানেল খুলবে — সেখান থেকে ছোট/বড় করা যাবে।';
+        }
+
+        // ---- YouTube লিংক (বা embed code) থেকে ১১-অক্ষরের ভিডিও ID বের করে ----
+        function parseId(url) {
+            url = String(url || '').trim();
+            if (!url) return null;
+            if (/^[a-zA-Z0-9_-]{11}$/.test(url)) return url; // শুধু ID-ই দিলে
+            var m;
+            if ((m = url.match(/youtu\.be\/([a-zA-Z0-9_-]{11})/i))) return m[1];
+            if ((m = url.match(/youtube(?:-nocookie)?\.com\/(?:shorts|embed|live|v)\/([a-zA-Z0-9_-]{11})/i))) return m[1];
+            if ((m = url.match(/[?&#]v=([a-zA-Z0-9_-]{11})/i))) return m[1];
+            return null;
+        }
+
+        // ---- t=90 / t=1m30s / start=90 → সেকেন্ডে বদলায় ----
+        function parseStart(url) {
+            var m = String(url || '').match(/[?&#](?:t|start)=([0-9hms]+)/i);
+            if (!m) return 0;
+            var s = m[1].toLowerCase(), total = 0, num = '';
+            for (var i = 0; i <= s.length; i++) {
+                var ch = s.charAt(i);
+                if (ch >= '0' && ch <= '9') { num += ch; }
+                else {
+                    if (num) total += parseInt(num, 10) * (ch === 'h' ? 3600 : (ch === 'm' ? 60 : 1));
+                    num = '';
+                }
+            }
+            return total;
+        }
+
+        // ---- বেছে নেওয়া সাইজ অনুযায়ী ভিডিওর HTML বানায় ----
+        // "ফুল-প্রস্থ" = পুরনো বারের (ytUrlInput) এক্ষ্যাকলি একই markup।
+        // নির্দিষ্ট প্রস্থে দুই স্তরের wrapper: padding-এর % আসলে প্যারেন্টের width
+        // অনুযায়ী হিসাব হয়, তাই এক div-এ max-width + padding-bottom দিলে 16:9
+        // অনুপাত ভেঙে যেত — ভেতরের div-এ padding দিলে ঠিক থাকে।
+        function buildHtml(id, startSec, size) {
+            var src = 'https://www.youtube.com/embed/' + id + (startSec ? ('?start=' + startSec) : '');
+            var frame = '<iframe src="' + src + '" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0;" allowfullscreen></iframe>';
+            if (size === 'full') {
+                return '<div data-yt-video="1" data-yt-size="full" style="position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden; max-width: 100%; margin: 15px 0;">' + frame + '</div><p>&nbsp;</p>';
+            }
+            var w = (size === '480' || size === '640' || size === '800') ? parseInt(size, 10) : 560; // অটো = 560px
+            return '<div style="max-width: ' + w + 'px; margin: 15px auto;">' +
+                   '<div data-yt-video="1" data-yt-size="' + (size === 'full' ? 'full' : size) + '" style="position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden;">' + frame + '</div>' +
+                   '</div><p>&nbsp;</p>';
+        }
+
+        // ---- লিংক লেখার সাথে সাথেই চেক: ID পেলে থাম্বনেইল দেখায় ----
+        function liveCheck() {
+            if (!urlIn || !hintEl) return;
+            var id = parseId(urlIn.value);
+            if (id) {
+                if (prevBox && prevImg) {
+                    prevImg.src = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
+                    prevBox.style.display = 'block';
+                }
+                setHint('ভিডিও পাওয়া গেছে (ID: ' + id + ') — সাইজ বেছে "Embed Video" চাপুন।');
+            } else {
+                if (prevBox) prevBox.style.display = 'none';
+                setHint(urlIn.value.trim() ? 'লিংকটা এখনো পুরো হয়নি — পুরো YouTube লিংকটা পেস্ট করুন।' : defaultHint());
+            }
+        }
+
+        function doEmbed() {
+            if (!curEditor) { hide(); return; }
+            var id = parseId(urlIn.value);
+            if (!id) {
+                setHint('লিংকটা বোঝা যায়নি — পুরো YouTube লিংকটা দিন, যেমন: https://www.youtube.com/watch?v=xxxxxxxxxxx');
+                try { urlIn.focus(); } catch (e) {}
+                return;
+            }
+            var html = buildHtml(id, parseStart(urlIn.value), sizeSel.value);
+            try { curEditor.focus(); } catch (e) {} // focus না দিলে কার্সরের জায়গায় বসত না
+            curEditor.insertHtml(html);
+            urlIn.value = '';
+            hide();
+        }
+
+        function buildPanel() {
+            panel = document.createElement('div');
+            panel.id = 'ytEmbedPopup';
+            panel.style.cssText = 'position:fixed;z-index:99999;display:none;flex-direction:column;background:#fff;border:2px solid #d01f1f;border-radius:10px;box-shadow:0 10px 32px rgba(0,0,0,.30);width:min(94vw,520px);overflow:hidden;';
+
+            // হেডার (YouTube-লাল) — ধরে টেনে সরানো যায়
+            headEl = document.createElement('div');
+            headEl.style.cssText = 'display:flex;align-items:center;gap:8px;padding:7px 10px;background:#d01f1f;color:#fff;cursor:move;user-select:none;touch-action:none;';
+            headEl.innerHTML = '<span style="display:inline-block;width:20px;height:14px;background:#fff;border-radius:4px;position:relative;flex:none;"><span style="position:absolute;left:7px;top:3px;width:0;height:0;border-left:5px solid #d01f1f;border-top:4px solid transparent;border-bottom:4px solid transparent;"></span></span>' +
+                '<span style="font-size:13px;font-weight:700;flex:1;white-space:nowrap">Insert YouTube Video</span>' +
+                '<i class="fas fa-grip" style="opacity:.65"></i>';
+            closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.title = 'বন্ধ করুন';
+            closeBtn.innerHTML = '<i class="fas fa-xmark"></i>';
+            closeBtn.style.cssText = 'border:0;background:rgba(255,255,255,.20);color:#fff;width:24px;height:24px;border-radius:6px;cursor:pointer;font-size:13px;line-height:1;';
+            closeBtn.addEventListener('click', function (e) { e.stopPropagation(); hide(); });
+            headEl.appendChild(closeBtn);
+            panel.appendChild(headEl);
+
+            var body = document.createElement('div');
+            body.style.cssText = 'padding:10px 12px;';
+
+            // লিংক ইনপুট + সাইজ ড্রপডাউন + Embed Video বাটন
+            var row = document.createElement('div');
+            row.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;';
+
+            urlIn = document.createElement('input');
+            urlIn.type = 'text';
+            urlIn.placeholder = 'YouTube ভিডিওর লিংক দিন (উদাহরণ: https://youtu.be/...)';
+            urlIn.style.cssText = 'flex:1;min-width:180px;padding:7px 10px;border:1px solid #ccc;background:#fff;color:#222;border-radius:6px;font-size:13px;outline:none;';
+            urlIn.addEventListener('input', liveCheck);
+            urlIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); doEmbed(); } });
+            row.appendChild(urlIn);
+
+            sizeSel = document.createElement('select');
+            sizeSel.title = 'ভিডিওর সাইজ (প্রস্থ)';
+            sizeSel.style.cssText = 'padding:7px 6px;border:1px solid #ccc;background:#fff;color:#222;border-radius:6px;font-size:12px;cursor:pointer;';
+            [['auto','অটো (560px)'],['full','ফুল-প্রস্থ (100%)'],['480','ছোট (480px)'],['640','মাঝারি (640px)'],['800','বড় (800px)']].forEach(function (o) {
+                var op = document.createElement('option');
+                op.value = o[0];
+                op.textContent = o[1];
+                sizeSel.appendChild(op);
+            });
+            row.appendChild(sizeSel);
+
+            embedBtn = document.createElement('button');
+            embedBtn.type = 'button';
+            embedBtn.textContent = 'Embed Video';
+            embedBtn.style.cssText = 'background:#d01f1f;color:#fff;border:0;border-radius:6px;padding:7px 14px;font-weight:700;font-size:13px;cursor:pointer;white-space:nowrap;';
+            embedBtn.addEventListener('click', doEmbed);
+            row.appendChild(embedBtn);
+
+            body.appendChild(row);
+
+            // লাইভ প্রিভিউ — ঠিক লিংক দিলেই ভিডিওর থাম্বনেইল দেখায়
+            prevBox = document.createElement('div');
+            prevBox.style.cssText = 'display:none;margin-top:8px;';
+            prevImg = document.createElement('img');
+            prevImg.alt = '';
+            prevImg.onerror = function () { prevBox.style.display = 'none'; };
+            prevImg.style.cssText = 'width:100%;max-width:260px;aspect-ratio:16/9;object-fit:cover;border-radius:6px;border:1px solid #eee;display:block;margin:0 auto;';
+            prevBox.appendChild(prevImg);
+            body.appendChild(prevBox);
+
+            panel.appendChild(body);
+
+            hintEl = document.createElement('div');
+            hintEl.style.cssText = 'padding:0 12px 9px;font-size:11px;color:#666;line-height:1.5;';
+            panel.appendChild(hintEl);
+
+            document.body.appendChild(panel);
+            makeDraggable();
+            setHint(defaultHint());
+        }
+
+        function position() {
+            if (!panel || panel.style.display === 'none') return;
+            var pw = panel.offsetWidth, ph = panel.offsetHeight;
+            if (moved) { // টেনে সরানো হয়ে থাকলে জায়গাটাই রাখি, শুধু স্ক্রিনের ভেতরে রাখি
+                var L = parseInt(panel.style.left, 10) || 0, T = parseInt(panel.style.top, 10) || 0;
+                panel.style.left = Math.max(6, Math.min(L, window.innerWidth - pw - 6)) + 'px';
+                panel.style.top = Math.max(6, Math.min(T, window.innerHeight - ph - 6)) + 'px';
+                return;
+            }
+            // প্যানেল এডিটরের উপরেই বসে (টুলবারের নিচে, মাঝ বরাবর) — এডিটরের
+            // বাইরের টুলবার/বাটনগুলো ঢেকে দেয় না, লেখার জায়গার কাছেই থাকে।
+            var er = null;
+            try { if (curEditor && curEditor.container && curEditor.container.$) er = curEditor.container.$.getBoundingClientRect(); } catch (e) {}
+            var left, top;
+            if (er && er.height > 0) {
+                left = er.left + Math.max(10, (er.width - pw) / 2);
+                top = er.top + 84; // টুলবার (২ সারি) পেরিয়ে এডিটিং এরিয়ার উপরে
+            } else {
+                left = (window.innerWidth - pw) / 2;
+                top = Math.max(10, window.innerHeight * 0.15);
+            }
+            left = Math.max(6, Math.min(left, window.innerWidth - pw - 6));
+            top = Math.max(6, Math.min(top, window.innerHeight - ph - 6));
+            panel.style.left = Math.round(left) + 'px';
+            panel.style.top = Math.round(top) + 'px';
+        }
+
+        // এডিটরের iframe-এর ভেতরে ফোকাস থাকলেও Esc কাজ করবে — iframe-এর key event
+        // মূল document-এ পৌঁছায় না, তাই ভেতরের document-এও আলাদা listener দরকার
+        // (Picture Tools-এর bindDoc-এর মতোই)। প্রতিবার show()-তে বাঁধা হয় —
+        // পুরনো doc-এ ফ্ল্যাগ থাকায় ডুপ্লিকেট হয় না, নতুন doc-এ নতুন করে বাঁধে।
+        function bindDoc(doc) {
+            if (!doc || !doc.addEventListener || doc.__ytEscBound) return;
+            doc.__ytEscBound = 1;
+            doc.addEventListener('keydown', function (e) {
+                if (e.key === 'Escape') hide();
+            }, true);
+        }
+
+        function show(editor) {
+            if (!panel) buildPanel();
+            curEditor = editor || (typeof CKEDITOR !== 'undefined' && CKEDITOR.instances && CKEDITOR.instances.editor1) || null;
+            try { if (curEditor && curEditor.document && curEditor.document.$) bindDoc(curEditor.document.$); } catch (e) {}
+            panel.style.display = 'flex';
+            position();
+            liveCheck(); // ইনপুটে আগের লিংক থাকলে তার প্রিভিউ/হিন্ট ফিরিয়ে আনে
+            try { urlIn.focus(); urlIn.select(); } catch (e) {}
+        }
+
+        function hide() {
+            if (panel) panel.style.display = 'none';
+        }
+
+        // হেডার ধরে টেনে সরানো যায় (মাউস + টাচ)
+        function makeDraggable() {
+            var dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+            function start(x, y) {
+                dragging = true; sx = x; sy = y;
+                var pr = panel.getBoundingClientRect();
+                ox = pr.left; oy = pr.top;
+            }
+            function move(x, y) {
+                if (!dragging) return;
+                moved = true;
+                panel.style.left = (ox + x - sx) + 'px';
+                panel.style.top = (oy + y - sy) + 'px';
+            }
+            headEl.addEventListener('mousedown', function (e) {
+                if (closeBtn.contains(e.target)) return;
+                start(e.clientX, e.clientY);
+                e.preventDefault();
+            });
+            document.addEventListener('mousemove', function (e) { move(e.clientX, e.clientY); });
+            document.addEventListener('mouseup', function () { dragging = false; });
+            headEl.addEventListener('touchstart', function (e) {
+                var t = e.touches[0];
+                start(t.clientX, t.clientY);
+            }, { passive: true });
+            document.addEventListener('touchmove', function (e) {
+                if (!dragging) return;
+                var t = e.touches[0];
+                move(t.clientX, t.clientY);
+            }, { passive: true });
+            document.addEventListener('touchend', function () { dragging = false; });
+        }
+
+        // প্যানেলের বাইরে ক্লিক বা Esc চাপলে বন্ধ হবে
+        document.addEventListener('mousedown', function (e) {
+            if (!panel || panel.style.display === 'none') return;
+            if (panel.contains(e.target)) return;
+            hide();
+        }, true);
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape' && panel && panel.style.display !== 'none') hide();
+        }, true);
+        window.addEventListener('resize', position);
+
+        return { show: show, hide: hide };
+    })();
+
+    // ============================================================
+    // ★ VIDEO TOOLS — এমবেড করা ভিডিও সিলেক্ট করে ছোট/বড় করুন (নতুন)
+    // এডিটরে বসানো YouTube ভিডিওতে ক্লিক করলেই ভিডিওর পাশে এই ভাসমান
+    // প্যানেলটি খোলে — Picture Tools-এর মতোই। এখানে আছে:
+    //   • ভিডিওর তালিকা (dropdown) — কোন ভিডিওটা সাইজ করবেন বেছে নেওয়া যায়
+    //   • ছোট (480px) / মাঝারি (640px) / বড় (800px) / পূর্ণ প্রস্থ (100%) বাটন
+    //   • Zoom Out / Zoom In (এক ক্লিকে ১০% করে ছোট/বড়)
+    //   • রিসেট — ভিডিওটা যে সাইজে বসানো হয়েছিল সেই আসল সাইজে ফেরায়
+    //
+    // কীভাবে সিলেকশন ধরা হয়: iframe-এর ওপর ক্লিক করলে এডিটরের document-এ
+    // mousedown + focusin ইভেন্ট iframe-টার ওপরই আসে (cross-origin হলেও),
+    // সেখান থেকে উপরে উঠে padding-bottom:56.25% ওয়ালা wrapper div-টা খুঁজে
+    // নেওয়া হয়। পুরনো সব ভিডিও (পুরনো বার/আগের আর্টিকেলের) — সবই চলবে।
+    //
+    // সাইজ বদলানোর নিয়ম: ভিডিও সবসময় 16:9 অনুপাতে থাকে। নির্দিষ্ট px সাইজে
+    // ভিডিওটা দুই স্তরের wrapper-এ থাকে (বাইরের div-এ max-width, ভেতরের
+    // div-এ padding-bottom:56.25% — এটাই "Insert YouTube Video" প্যানেলের
+    // এক্স্যাকলি একই markup), ফুল-প্রস্থে এক স্তরে। বাটন চাপলে এই দুইয়ের
+    // মধ্যে রূপান্তর হয় — তাই frontend-এ কিছুই বদলাতে হয় না।
+    // ============================================================
+    window.__vtPopup = (function () {
+        var panel = null, headEl = null, closeBtn = null, hintEl = null, vidSel = null;
+        var curVideo = null, curDoc = null, lastListSig = null;
+
+        function setHint(msg) { if (hintEl) hintEl.textContent = msg; }
+
+        function defaultHint() {
+            return 'ভিডিওতে ক্লিক করুন, অথবা উপরের তালিকা থেকে ভিডিও সিলেক্ট করে সাইজ বাটনে ক্লিক করুন। ভিডিও সবসময় 16:9 অনুপাতে থাকবে।';
+        }
+
+        // ---- চেনার হেল্পার: YouTube iframe / ভিডিও wrapper / সাইজ-বাহক ----
+        function isYtFrame(f) {
+            if (!f || f.tagName !== 'IFRAME') return false;
+            return /youtube(-nocookie)?\.com\/embed|youtu\.be/.test(String(f.getAttribute('src') || ''));
+        }
+
+        function isVideoWrapper(el) {
+            if (!el || el.tagName !== 'DIV') return false;
+            if (String(el.getAttribute('style') || '').indexOf('padding-bottom') === -1) return false;
+            var f = el.querySelector('iframe');
+            return f ? isYtFrame(f) : false;
+        }
+
+        // এডিটরের সব এমবেড করা ভিডিওর wrapper-div তালিকা
+        function listVideos(doc) {
+            var out = [];
+            if (!doc || !doc.querySelectorAll) return out;
+            var fs = doc.querySelectorAll('iframe');
+            for (var i = 0; i < fs.length; i++) {
+                if (!isYtFrame(fs[i])) continue;
+                var w = fs[i].parentNode;
+                while (w && w !== doc.body && w !== doc.documentElement) {
+                    if (isVideoWrapper(w)) break;
+                    w = w.parentNode;
+                }
+                if (w && isVideoWrapper(w) && out.indexOf(w) === -1) out.push(w);
+            }
+            return out;
+        }
+
+        // বাইরের সাইজ-বাহক div (max-width যেটার ওপর থাকে) — ফুল-প্রস্থ ভিডিওতে নেই।
+        // ব্যবহারকারীর নিজের কোনো div (যেটায় ভিডিও ছাড়াও আরো কিছু থাকতে পারে) ভুল
+        // করে বাহক ভেবে সাইজ বদলাতে না হয়, তাই শুধু সেই div-কেই বাহক ধরা হয় যেটার
+        // একমাত্র child এই ভিডিওটাই।
+        function carrierOf(inner, doc) {
+            var p = inner.parentNode;
+            if (p && p.tagName === 'DIV' && p !== doc.body) {
+                var st = String(p.getAttribute('style') || '');
+                if (st.indexOf('max-width') !== -1) {
+                    var kids = p.children;
+                    if (kids.length === 1 && kids[0] === inner) return p;
+                }
+            }
+            return null;
+        }
+
+        // বাহক না থাকলে (ফুল-প্রস্থ ভিডিও) বানিয়ে দেয় — ভেতরের ভিডিওটা ঢুকিয়ে
+        function ensureCarrier(inner, doc) {
+            var c = carrierOf(inner, doc);
+            if (c) return c;
+            c = doc.createElement('div');
+            c.setAttribute('style', 'max-width: 560px; margin: 15px auto;');
+            inner.parentNode.insertBefore(c, inner);
+            c.appendChild(inner);
+            return c;
+        }
+
+        // ---- ক্লিক-ক্যাচার ওভারলে ----
+        // ভিডিওর iframe-এর ওপর স্বচ্ছ div — এডিটরে ভিডিওতে ক্লিক করলে সেটা এই
+        // div-এ লাগে (ক্লিক iframe-এর ভেতরে ঢুকে যায় না), ফলে doc-level mousedown
+        // listener-ই ভিডিওটা ধরে প্যানেল খুলে দিতে পারে। CKEditor widget-এর
+        // mask-এর এক্স্যাকলি একই কৌশল। এই div শুধুই এডিটরের ভেতরে — সেভ/সোর্স
+        // ভিউতে কখনো যায় না (getData wrapper আর submit-এর আগে খুলে ফেলা হয়)।
+        function ensureOverlays(doc) {
+            if (!doc || !doc.querySelectorAll || !doc.createElement) return;
+            listVideos(doc).forEach(function (w) {
+                if (w.querySelector('.__vt-catch')) return;
+                var ov = doc.createElement('div');
+                ov.className = '__vt-catch';
+                ov.setAttribute('style', 'position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; cursor: pointer; background: transparent;');
+                w.appendChild(ov);
+            });
+        }
+        function stripOverlays(doc) {
+            if (!doc || !doc.querySelectorAll) return;
+            var ovs = doc.querySelectorAll('.__vt-catch');
+            for (var i = 0; i < ovs.length; i++) {
+                if (ovs[i].parentNode) ovs[i].parentNode.removeChild(ovs[i]);
+            }
+        }
+
+        // ---- আসল কাজ: সাইজ প্রয়োগ ----
+        // size: '480' | '640' | '800' = px প্রস্থ; 'full' = পূর্ণ প্রস্থ (বাহক খুলে দেয়)
+        function applySize(inner, size) {
+            var doc = inner.ownerDocument;
+            if (size === 'full') {
+                var c = carrierOf(inner, doc);
+                if (c) { // বাহক সরিয়ে ভিডিওটা সরাসরি বসিয়ে দিই
+                    c.parentNode.insertBefore(inner, c);
+                    c.parentNode.removeChild(c);
+                }
+                inner.setAttribute('style', 'position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden; max-width: 100%; margin: 15px 0;');
+            } else {
+                var c2 = ensureCarrier(inner, doc);
+                c2.setAttribute('style', 'max-width: ' + size + 'px; margin: 15px auto;');
+                inner.setAttribute('style', 'position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden;');
+            }
+        }
+
+        // Zoom — এখনকার প্রস্থের ১০% করে বাড়ায়/কমায় (২০০px-এর নিচে নামে না)
+        function zoomVideo(inner, dir) {
+            var doc = inner.ownerDocument;
+            var r = inner.getBoundingClientRect();
+            var cur = Math.round(r.width) || 560;
+            var step = Math.max(40, Math.round(cur * 0.1));
+            var nw = Math.max(200, Math.min(1600, cur + dir * step));
+            var c = ensureCarrier(inner, doc);
+            c.setAttribute('style', 'max-width: ' + nw + 'px; margin: 15px auto;');
+            inner.setAttribute('style', 'position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden;');
+        }
+
+        // ভিডিওটা প্রথমবার সিলেক্ট হলে তার "আসল সাইজ" মনে রাখে (data-yt-size) —
+        // রিসেটে কাজে লাগে। নতুন বসানো ভিডিওতে "Insert YouTube Video" প্যানেলই
+        // এই attribute দিয়ে দেয়; পুরনো ভিডিওতে এখানে সেটা হয়।
+        function stampDefault(inner, doc) {
+            if (inner.getAttribute('data-yt-size')) return;
+            var c = carrierOf(inner, doc);
+            if (!c) { inner.setAttribute('data-yt-size', 'full'); return; }
+            var m = String(c.getAttribute('style') || '').match(/max-width:\s*([0-9]+)px/);
+            var w = m ? parseInt(m[1], 10) : 560;
+            inner.setAttribute('data-yt-size', (w === 480 || w === 640 || w === 800) ? String(w) : 'auto');
+        }
+
+        // রিসেট — বসানোর সময়ের আসল সাইজে ফেরায়
+        function resetVideo(inner) {
+            var def = String(inner.getAttribute('data-yt-size') || '');
+            if (def === 'full' || def === '480' || def === '640' || def === '800') { applySize(inner, def); return def; }
+            if (def === 'auto' || def === '560') { applySize(inner, '560'); return '560'; }
+            var doc = inner.ownerDocument;
+            if (carrierOf(inner, doc)) { applySize(inner, '560'); return '560'; }
+            applySize(inner, 'full');
+            return 'full';
+        }
+
+        function sizeName(k) {
+            if (k === 'full') return 'পূর্ণ প্রস্থ (100%)';
+            if (k === '480') return 'ছোট (480px)';
+            if (k === '640') return 'মাঝারি (640px)';
+            if (k === '800') return 'বড় (800px)';
+            return 'অটো (560px)';
+        }
+
+        // ---- লাল সিলেকশন আউটলাইন ----
+        function clearOutlines(doc) {
+            listVideos(doc).forEach(function (w) {
+                if (w.style.outline) { w.style.outline = ''; w.style.outlineOffset = ''; }
+            });
+        }
+
+        // ---- প্যানেল ----
+        function buildPanel() {
+            (function () { // বাটনের hover-ইফেক্টের জন্য ছোট CSS (আলাদা ফাইল লাগে না)
+                if (document.getElementById('__ckVtStyle')) return;
+                var st = document.createElement('style');
+                st.id = '__ckVtStyle';
+                st.textContent =
+                    '#videoToolsPopup button{transition:background .12s,color .12s,border-color .12s;}' +
+                    '#videoToolsPopup button:hover{background:#f3f4f6;border-color:#9ca3af;}' +
+                    '#videoToolsPopup button:active{transform:translateY(1px);}' +
+                    '#videoToolsPopup select{cursor:pointer;}';
+                (document.head || document.getElementsByTagName('head')[0]).appendChild(st);
+            })();
+
+            panel = document.createElement('div');
+            panel.id = 'videoToolsPopup';
+            panel.style.cssText = 'position:fixed;z-index:99999;display:none;flex-direction:column;background:#fff;border:2px solid #d01f1f;border-radius:10px;box-shadow:0 10px 32px rgba(0,0,0,.30);max-width:min(94vw,560px);overflow:hidden;';
+
+            // হেডার (YouTube-লাল) — ধরে টেনে সরানো যায়
+            headEl = document.createElement('div');
+            headEl.style.cssText = 'display:flex;align-items:center;gap:8px;padding:7px 10px;background:#d01f1f;color:#fff;cursor:move;user-select:none;touch-action:none;';
+            headEl.innerHTML = '<i class="fas fa-up-down-left-right" style="font-size:12px;"></i>' +
+                '<span style="font-size:13px;font-weight:700;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">এমবেড করা ভিডিও সিলেক্ট করে ছোট/বড় করুন</span>' +
+                '<i class="fas fa-grip" style="opacity:.65;"></i>';
+            closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.title = 'বন্ধ করুন';
+            closeBtn.innerHTML = '<i class="fas fa-xmark"></i>';
+            closeBtn.style.cssText = 'border:0;background:rgba(255,255,255,.20);color:#fff;width:24px;height:24px;border-radius:6px;cursor:pointer;font-size:13px;line-height:1;flex:none;';
+            closeBtn.addEventListener('click', function (e) { e.stopPropagation(); hide(); });
+            headEl.appendChild(closeBtn);
+            panel.appendChild(headEl);
+
+            var body = document.createElement('div');
+            body.style.cssText = 'padding:10px 12px;';
+
+            // ভিডিওর তালিকা (dropdown) — ক্লিক ছাড়াই ভিডিও বেছে নেওয়ার নিশ্চিত পথ
+            vidSel = document.createElement('select');
+            vidSel.title = 'এডিটরে বসানো ভিডিওর তালিকা';
+            vidSel.style.cssText = 'flex:1 1 150px;min-width:140px;max-width:100%;padding:6px 6px;border:1px solid #ccc;background:#fff;color:#222;border-radius:6px;font-size:12px;';
+            vidSel.innerHTML = '<option value="">— এডিটরে কোনো ভিডিও নেই —</option>';
+            vidSel.addEventListener('change', function () {
+                if (!vidSel.value || !curDoc) return;
+                var vids = listVideos(curDoc);
+                var v = vids[parseInt(vidSel.value, 10)];
+                if (v) showFor(v);
+            });
+            body.appendChild(vidSel);
+
+            // সাইজ বাটন
+            var row2 = document.createElement('div');
+            row2.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px;';
+            var btnCss = 'background:#fff;color:#222;border:1px solid #ccc;border-radius:6px;padding:6px 10px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;';
+            [['480', 'ছোট (480px)', 'ছোট সাইজ — 480px প্রস্থ'],
+             ['640', 'মাঝারি (640px)', 'মাঝারি সাইজ — 640px প্রস্থ'],
+             ['800', 'বড় (800px)', 'বড় সাইজ — 800px প্রস্থ'],
+             ['full', 'পূর্ণ প্রস্থ (100%)', 'পূর্ণ প্রস্থ — 100% (ফুল-স্ক্রিন প্রশস্ত)']].forEach(function (o) {
+                var b = document.createElement('button');
+                b.type = 'button';
+                b.textContent = o[1];
+                b.title = o[2];
+                b.style.cssText = btnCss;
+                b.addEventListener('click', function () { doApply(function (v) { applySize(v, o[0]); return o[0]; }); });
+                row2.appendChild(b);
+            });
+
+            var sep1 = document.createElement('div');
+            sep1.style.cssText = 'width:1px;height:22px;background:#e5e7eb;margin:0 2px;';
+            row2.appendChild(sep1);
+
+            // Zoom বাটন (ছোট করুন / বড় করুন)
+            [['-1', 'fa-magnifying-glass-minus', 'Zoom Out — ছোট করুন (১০% করে কমে)'],
+             ['1', 'fa-magnifying-glass-plus', 'Zoom In — বড় করুন (১০% করে বাড়ে)']].forEach(function (o) {
+                var b = document.createElement('button');
+                b.type = 'button';
+                b.innerHTML = '<i class="fas ' + o[1] + '"></i>';
+                b.title = o[2];
+                b.style.cssText = btnCss + 'padding:6px 9px;';
+                b.addEventListener('click', function () { doApply(function (v) { zoomVideo(v, parseInt(o[0], 10)); return 'zoom'; }); });
+                row2.appendChild(b);
+            });
+
+            var sep2 = document.createElement('div');
+            sep2.style.cssText = 'width:1px;height:22px;background:#e5e7eb;margin:0 2px;';
+            row2.appendChild(sep2);
+
+            // রিসেট বাটন
+            var rst = document.createElement('button');
+            rst.type = 'button';
+            rst.title = 'ভিডিওটা যে সাইজে বসানো হয়েছিল সেই আসল সাইজে ফেরান';
+            rst.innerHTML = '<i class="fas fa-xmark"></i> রিসেট';
+            rst.style.cssText = btnCss + 'background:#d01f1f;color:#fff;border-color:#d01f1f;';
+            rst.addEventListener('click', function () { doApply(resetVideo); });
+            row2.appendChild(rst);
+
+            body.appendChild(row2);
+            panel.appendChild(body);
+
+            hintEl = document.createElement('div');
+            hintEl.style.cssText = 'padding:0 12px 9px;font-size:11px;color:#666;line-height:1.5;';
+            panel.appendChild(hintEl);
+
+            document.body.appendChild(panel);
+            makeDraggable();
+            setHint(defaultHint());
+        }
+
+        // সাইজ-বাটনের কমন অংশ: সিলেকশন আছে কি না দেখে কাজটা করে, হিন্ট আপডেট করে
+        function doApply(fn) {
+            if (!curVideo || !curVideo.isConnected) {
+                setHint('আগে ভিডিওটায় ক্লিক করুন, অথবা উপরের তালিকা থেকে ভিডিওটা বেছে নিন।');
+                return;
+            }
+            var key = fn(curVideo);
+            setTimeout(function () {
+                var w = 0;
+                try { w = Math.round(curVideo.getBoundingClientRect().width); } catch (e) {}
+                setHint((key === 'zoom' ? 'জুম করা হয়েছে' : (key === 'full' ? 'পূর্ণ প্রস্থ করা হয়েছে' : sizeName(key) + ' করা হয়েছে')) +
+                    ' — এখনকার প্রস্থ: ' + w + 'px। আরও ছোট/বড় করতে বাটনে ক্লিক করুন।');
+                position();
+            }, 60);
+            setTimeout(position, 320);
+        }
+
+        // ---- তালিকা (dropdown) ভরাট ----
+        function listSig(vids) {
+            var parts = [];
+            for (var i = 0; i < vids.length; i++) {
+                var m = String(vids[i].querySelector('iframe').getAttribute('src') || '').match(/embed\/([a-zA-Z0-9_-]{11})/);
+                parts.push(m ? m[1] : '?');
+            }
+            return vids.length + ':' + parts.join(',');
+        }
+
+        function refreshList(doc) {
+            if (doc && doc.querySelectorAll) curDoc = doc;
+            if (!vidSel || !curDoc || !curDoc.querySelectorAll) return;
+            var vids = listVideos(curDoc);
+            var sig = listSig(vids);
+            if (sig === lastListSig && vidSel.options.length) { syncSel(vids); return; }
+            lastListSig = sig;
+            var opts = '';
+            if (!vids.length) {
+                opts = '<option value="">— এডিটরে কোনো ভিডিও নেই —</option>';
+            } else {
+                opts = '<option value="">— ভিডিও সিলেক্ট করুন —</option>';
+                for (var i = 0; i < vids.length; i++) {
+                    opts += '<option value="' + i + '">ভিডিও ' + (i + 1) + '</option>';
+                }
+            }
+            vidSel.innerHTML = opts;
+            syncSel(vids);
+        }
+
+        function syncSel(vids) {
+            if (!vidSel || !curVideo) return;
+            for (var i = 0; i < vids.length; i++) {
+                if (vids[i] === curVideo) { vidSel.value = String(i); return; }
+            }
+            vidSel.value = '';
+        }
+
+        // ---- অবস্থান: ভিডিওর ঠিক উপরে/নিচে ----
+        function elRect(el) { // এডিটর iframe-এর ভেতরের ভিডিওর অবস্থান বাইরের পেজে আনে
+            var r = el.getBoundingClientRect();
+            var left = r.left, top = r.top, right = r.right, bottom = r.bottom;
+            try {
+                var win = el.ownerDocument && el.ownerDocument.defaultView;
+                var fr = win && win.frameElement;
+                if (fr) {
+                    var frr = fr.getBoundingClientRect();
+                    var ox = frr.left + (fr.clientLeft || 0), oy = frr.top + (fr.clientTop || 0);
+                    left = ox + r.left; top = oy + r.top; right = ox + r.right; bottom = oy + r.bottom;
+                }
+            } catch (e) {}
+            return { left: left, top: top, width: r.width, height: r.height, right: right, bottom: bottom };
+        }
+
+        function position() {
+            if (!panel || panel.style.display === 'none') return;
+            if (!curVideo || !curVideo.isConnected) { hide(); return; }
+            var r = elRect(curVideo);
+            if (!r || (r.width === 0 && r.height === 0)) { hide(); return; }
+            var pw = panel.offsetWidth, ph = panel.offsetHeight;
+            var top = r.top - ph - 8;
+            if (top < 6) top = r.bottom + 8;
+            if (top + ph > window.innerHeight - 6) top = Math.max(6, window.innerHeight - ph - 6);
+            var left = r.left + r.width / 2 - pw / 2;
+            if (left < 6) left = 6;
+            if (left + pw > window.innerWidth - 6) left = window.innerWidth - pw - 6;
+            panel.style.left = Math.round(left) + 'px';
+            panel.style.top = Math.round(top) + 'px';
+        }
+
+        // এডিটরের document-এর সাথে যুক্ত হওয়া। flag-এর বদলে ছোট প্রোব-ইভেন্ট
+        // দিয়ে যাচাই করা হয় listener আসলেই বেঁচে আছে কি না — source↔wysiwyg
+        // মোড বদলে CKEditor iframe/document বদলে দিলে flag থেকে গিয়েও listener
+        // মরে যেতে পারে; তখন আবার বেঁধে দেওয়া হয়। (কার্যক্রম idempotent,
+        // তাই দুবার বাঁধলেও কিছু নষ্ট হয় না — প্রোব বলে দিবার প্রয়োজনও হয় না।)
+        function docCanary(doc, key) {
+            var on = doc['__vt' + key + 'On'], hit = '__vt' + key + 'Hit', evn = '__vt' + key + 'Ev';
+            if (on) {
+                doc[hit] = 0;
+                try { doc.dispatchEvent(new Event(evn)); } catch (e) {}
+                if (doc[hit] === 1) return true; // listener এখনো বেঁচে আছে
+            }
+            doc['__vt' + key + 'On'] = 1;
+            doc[hit] = 0;
+            doc.addEventListener(evn, function () { doc[hit] = 1; }, true);
+            try { doc.dispatchEvent(new Event(evn)); } catch (e) {}
+            return false;
+        }
+
+        function bindDoc(doc) {
+            if (!doc || !doc.addEventListener) return;
+            if (docCanary(doc, 'DocProbe')) return;
+            doc.addEventListener('scroll', position, true);
+            doc.addEventListener('keydown', function (e) {
+                if (e.key === 'Escape' && panel && panel.style.display !== 'none') hide();
+            }, true);
+            // ভিডিওর বাইরে (এডিটরের লেখায়) ক্লিক করলে প্যানেল বন্ধ; ভিডিওতে
+            // ক্লিক হলে বন্ধ হবে না — সেটা সিলেকশন হ্যান্ডলারই দেখবে
+            doc.addEventListener('mousedown', function (e) {
+                if (!panel || panel.style.display === 'none') return;
+                var n = e.target;
+                while (n && n !== doc.body) {
+                    if (isVideoWrapper(n)) return;
+                    n = n.parentNode;
+                }
+                hide();
+            }, true);
+        }
+
+        // ভিডিও সিলেক্ট করার মূল হ্যান্ডলার — iframe/ভিডিওর যেকোনো জায়গায় ক্লিক ধরে
+        function bindVideoEvents(doc) {
+            if (!doc || !doc.addEventListener) return;
+            if (docCanary(doc, 'SelProbe')) return;
+            function trySelect(t) {
+                var n = t;
+                while (n && n.tagName) {
+                    if (isVideoWrapper(n)) { showFor(n); return; }
+                    n = n.parentNode;
+                }
+            }
+            doc.addEventListener('mousedown', function (ev) { trySelect(ev.target); }, true);
+            doc.addEventListener('dblclick', function (ev) { trySelect(ev.target); }, true);
+            // cross-origin iframe-এ ক্লিক করলে editor-doc-এ focusin আসে target=iframe নিয়ে
+            doc.addEventListener('focusin', function (ev) {
+                var t = ev.target;
+                if (t && t.tagName === 'IFRAME') {
+                    var n = t;
+                    while (n && n !== doc.body) {
+                        if (isVideoWrapper(n)) { showFor(n); return; }
+                        n = n.parentNode;
+                    }
+                }
+            }, true);
+        }
+
+        function showFor(inner) {
+            if (!panel) buildPanel();
+            if (!inner || !inner.parentNode) return;
+            curVideo = inner;
+            var doc = inner.ownerDocument;
+            curDoc = doc;
+            clearOutlines(doc);
+            inner.style.outline = '3px solid #e11d48';
+            inner.style.outlineOffset = '2px';
+            stampDefault(inner, doc);
+            bindDoc(doc);
+            bindVideoEvents(doc);
+            refreshList(doc);
+            var w = 0;
+            try { w = Math.round(inner.getBoundingClientRect().width); } catch (e) {}
+            setHint('ভিডিও সিলেক্ট হয়েছে — এখনকার প্রস্থ: ' + w + 'px। সাইজ বাটনে ক্লিক করুন; ভিডিওর বাইরে ক্লিক বা Esc চাপলে প্যানেল বন্ধ হবে।');
+            panel.style.display = 'flex';
+            position();
+        }
+
+        function hide() {
+            if (panel) panel.style.display = 'none';
+            if (curVideo && curVideo.style && curVideo.style.outline) {
+                curVideo.style.outline = '';
+                curVideo.style.outlineOffset = '';
+            }
+            curVideo = null;
+            if (vidSel) vidSel.value = '';
+        }
+
+        // হেডার ধরে টেনে সরানো যায় (মাউস + টাচ)
+        function makeDraggable() {
+            var dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+            function start(x, y) {
+                dragging = true; sx = x; sy = y;
+                var pr = panel.getBoundingClientRect();
+                ox = pr.left; oy = pr.top;
+            }
+            function move(x, y) {
+                if (!dragging) return;
+                panel.style.left = (ox + x - sx) + 'px';
+                panel.style.top = (oy + y - sy) + 'px';
+            }
+            headEl.addEventListener('mousedown', function (e) {
+                if (closeBtn.contains(e.target)) return;
+                start(e.clientX, e.clientY);
+                e.preventDefault();
+            });
+            document.addEventListener('mousemove', function (e) { move(e.clientX, e.clientY); });
+            document.addEventListener('mouseup', function () { dragging = false; });
+            headEl.addEventListener('touchstart', function (e) {
+                var t = e.touches[0];
+                start(t.clientX, t.clientY);
+            }, { passive: true });
+            document.addEventListener('touchmove', function (e) {
+                if (!dragging) return;
+                var t = e.touches[0];
+                move(t.clientX, t.clientY);
+            }, { passive: true });
+            document.addEventListener('touchend', function () { dragging = false; });
+        }
+
+        // প্যানেলের বাইরে (এডিটরের iframe-এর বাইরের পেজে) ক্লিক বা Esc চাপলে বন্ধ।
+        // অন্য ভিডিওতে ক্লিক করলে বন্ধ হবে না — সেটাই নতুন সিলেকশন হবে।
+        function isEditableVideo(t) {
+            var n = t;
+            while (n && n.tagName) {
+                if (isVideoWrapper(n)) return true;
+                n = n.parentNode;
+            }
+            return false;
+        }
+        document.addEventListener('mousedown', function (e) {
+            if (!panel || panel.style.display === 'none') return;
+            if (panel.contains(e.target)) return;
+            if (isEditableVideo(e.target)) return;
+            hide();
+        }, true);
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape' && panel && panel.style.display !== 'none') hide();
+        }, true);
+        window.addEventListener('scroll', position, true);
+        window.addEventListener('resize', position);
+        // সেভের আগে লাল আউটলাইন আর ক্লিক-ক্যাচার ওভারলে মুছে ফেলা হয় (নইলে
+        // আর্টিকেলের সাথে সেভ হয়ে যেত)
+        document.addEventListener('submit', function () {
+            if (curDoc) { clearOutlines(curDoc); stripOverlays(curDoc); }
+        }, true);
+
+        return {
+            show: showFor,
+            hide: hide,
+            position: position,
+            refresh: refreshList,
+            bind: function (doc) { bindVideoEvents(doc); bindDoc(doc); ensureOverlays(doc); refreshList(doc); },
+            ensureOverlays: ensureOverlays,
+            stripOverlays: stripOverlays
+        };
+    })();
+
+    // getData() নিয়ে ভয় নেই — ক্লিক-ক্যাচার div সোর্স-ভিউ/সেভ হওয়া HTML-এ কখনো
+    // যাবে না। CKEditor-এর সব serialization (updateElement, source view, AJAX
+    // save) এই getData দিয়েই চলে, তাই এখানে ওভারলে খুলে দিয়ে তারপর আবার
+    // বসিয়ে দেওয়া হয় (watcher নিজেও ১.৫ সেকেন্ড পরপর ঠিক করে দেয়)।
+    try {
+        if (typeof CKEDITOR !== 'undefined' && CKEDITOR.editor && CKEDITOR.editor.prototype && !CKEDITOR.editor.prototype.__vtGdWrapped) {
+            CKEDITOR.editor.prototype.__vtGdWrapped = 1;
+            (function () {
+                var origGet = CKEDITOR.editor.prototype.getData;
+                CKEDITOR.editor.prototype.getData = function () {
+                    var d = null;
+                    try { d = this.document && this.document.$; } catch (e) {}
+                    if (d && window.__vtPopup) { try { window.__vtPopup.stripOverlays(d); } catch (e) {} }
+                    var out = origGet.apply(this, arguments);
+                    if (d && window.__vtPopup) { try { window.__vtPopup.ensureOverlays(d); } catch (e) {} }
+                    return out;
+                };
+            })();
+        }
+    } catch (e) {}
+
+    // এডিটর খোলা/content বদলালে Video Tools চালু — instanceReady / contentDom /
+    // afterInsertHtml / ১.৫-সেকেন্ড self-heal watch সব জায়গা থেকে কল হয়
+    // (window.__vtToolsDoc)। সব ধাপ idempotent — বারবার কলে কিছু নষ্ট হয় না।
+
     var ckConfig = {
         height: 400,
         // ===== Added 18 new plugins for a much richer toolbar =====
@@ -286,7 +1163,7 @@ if (typeof CKEDITOR !== 'undefined') {
         //   inserted <iframe>: it strips the style attribute (embeds lose their width/height -> tiny
         //   players) and adds sandbox="" (blocks the player JS, so embedded videos cannot play).
         //   Without the plugin, iframes inserted via the URL inputs stay exactly as generated.
-        extraPlugins: 'justify,colorbutton,font,emoji,uploadimage,copyformatting,codesnippet,mathjax,magicline,autogrow,tableresize,tableselection,tabletools,sourcedialog,colordialog,a11yhelp,liststyle,placeholder,templates,preview,print,pastefromword,computerupload,pdfupload',
+        extraPlugins: 'justify,colorbutton,font,emoji,uploadimage,copyformatting,codesnippet,mathjax,magicline,autogrow,tableresize,tableselection,tabletools,sourcedialog,colordialog,a11yhelp,liststyle,placeholder,templates,preview,print,pastefromword,computerupload,pdfupload,ytvideo',
         // ACF fully disabled: admin-trusted content must be saved exactly as inserted.
         // (CKEditor's default content filter was silently stripping style properties — width:100%,
         //  max-width, margin, border, position... — from embedded <iframe>/<div> markup, shrinking
@@ -306,7 +1183,8 @@ if (typeof CKEDITOR !== 'undefined') {
             // ★ PDF Upload বাটন সবসময় দেখা যাবে। PDF base64 করা যায় না (ব্রাউজার
             //   data: URI PDF খুলতে দেয় না), তাই ckeditor_upload.php NA thakle
             //   ক্লিক করলে alert-এ বলা হবে ফাইলটা কোথায় রাখতে হবে।
-            { name: 'insert', items: ['Image','ComputerUpload','PdfUpload','Flash','Table','HorizontalRule','Smiley','EmojiPanel','SpecialChar','PageBreak','CodeSnippet','Mathjax','Placeholder'] },
+            // ★ YtVideo — "Insert YouTube Video" প্যানেল খোলে (লিংক + সাইজ দিয়ে ভিডিও বসানো যায়)।
+            { name: 'insert', items: ['Image','ComputerUpload','PdfUpload','YtVideo','Flash','Table','HorizontalRule','Smiley','EmojiPanel','SpecialChar','PageBreak','CodeSnippet','Mathjax','Placeholder'] },
             '/',
             { name: 'styles', items: ['Styles','Format','Font','FontSize'] },
             { name: 'colors', items: ['TextColor','BGColor','Colordialog'] },
@@ -1423,11 +2301,12 @@ if (typeof CKEDITOR !== 'undefined') {
             window.__igUpgradeScripts(ev.editor);
             window.__igRepairDoc(__igDoc); window.__igFitDoc(__igDoc); window.__igScaleAll(__igDoc);
             window.__igPanelBind(__igDoc); window.__igPanelMaybeShow(__igDoc); window.__igPanelRefreshList(__igDoc);
+            if (window.__vtPopup) { try { window.__vtPopup.bind(__igDoc); } catch (x) {} } // ★ Video Tools (ভিডিও ছোট/বড়)
             ev.editor.on('doubleclick', function(e) { try { window.__igPanelFromNode(ev.editor.document.$, e.data.getTarget().$); } catch (x) {} });
-            ev.editor.on('afterInsertHtml', function() { try { var d2 = ev.editor.document.$; window.__igRepairDoc(d2); window.__igScaleAll(d2); window.__igPanelMaybeShow(d2); window.__igPanelRefreshList(d2); } catch (x) {} });
+            ev.editor.on('afterInsertHtml', function() { try { var d2 = ev.editor.document.$; window.__igRepairDoc(d2); window.__igScaleAll(d2); window.__igPanelMaybeShow(d2); window.__igPanelRefreshList(d2); if (window.__vtPopup) { try { window.__vtPopup.bind(d2); } catch (x) {} } } catch (x) {} });
         } catch (e) {}
     });
-    try { var __igEd = CKEDITOR.instances.editor1; if (__igEd) { __igEd.on('contentDom', function() { try { var __igDoc = __igEd.document.$; if (window.__applyDefaultFont) window.__applyDefaultFont(__igEd); if (window.__forceDefaultFontCombo) window.__forceDefaultFontCombo(__igEd); window.__igRepairDoc(__igDoc); window.__igFitDoc(__igDoc); window.__igScaleAll(__igDoc); window.__igPanelBind(__igDoc); window.__igPanelMaybeShow(__igDoc); window.__igPanelRefreshList(__igDoc); } catch (e) {} }); } } catch (e) {}
+    try { var __igEd = CKEDITOR.instances.editor1; if (__igEd) { __igEd.on('contentDom', function() { try { var __igDoc = __igEd.document.$; if (window.__applyDefaultFont) window.__applyDefaultFont(__igEd); if (window.__forceDefaultFontCombo) window.__forceDefaultFontCombo(__igEd); window.__igRepairDoc(__igDoc); window.__igFitDoc(__igDoc); window.__igScaleAll(__igDoc); window.__igPanelBind(__igDoc); window.__igPanelMaybeShow(__igDoc); window.__igPanelRefreshList(__igDoc); if (window.__vtPopup) { try { window.__vtPopup.bind(__igDoc); } catch (x) {} } } catch (e) {} }); } } catch (e) {}
     // Self-healing watch: CKEditor may swap the editing document object (setData round-trips,
     // source-mode toggles) WITHOUT firing contentDom — the panel listeners bound at startup
     // would then be dead. Every 1.5s, if the current doc is not bound yet, re-run repair +
@@ -1440,6 +2319,7 @@ if (typeof CKEDITOR !== 'undefined') {
             if (window.__applyDefaultFont) window.__applyDefaultFont(ed); // ★ default font self-heal
             if (window.__forceDefaultFontCombo) window.__forceDefaultFontCombo(ed); // ★ toolbar label self-heal
             window.__igPanelHookElements(d);
+            if (window.__vtPopup) { try { window.__vtPopup.bind(d); } catch (x) {} } // ★ Video Tools self-heal
             if (d.__igPanelBound) return;
             window.__igRepairDoc(d); window.__igFitDoc(d); window.__igScaleAll(d);
             window.__igPanelBind(d); window.__igPanelMaybeShow(d); window.__igPanelRefreshList(d);

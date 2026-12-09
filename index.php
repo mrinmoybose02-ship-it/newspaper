@@ -1420,6 +1420,32 @@ try { $pdo->exec("ALTER TABLE news ADD COLUMN tags VARCHAR(500) DEFAULT '' AFTER
 
  $pdo->exec("CREATE TABLE IF NOT EXISTS subcategories (id INT AUTO_INCREMENT PRIMARY KEY,category_id INT NOT NULL,name VARCHAR(255) NOT NULL,slug VARCHAR(255) NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,INDEX idx_category (category_id),INDEX idx_slug (slug)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
  $pdo->exec("CREATE TABLE IF NOT EXISTS news_subcategories (news_id INT NOT NULL,subcategory_id INT NOT NULL,PRIMARY KEY (news_id, subcategory_id),INDEX idx_sub (subcategory_id),INDEX idx_news (news_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+// ============================================================
+//   ★ v7.31 MULTI-CATEGORY SUPPORT — news_categories junction table
+//   Add News-এ একটি সংবাদে একাধিক category/subcategory select করা
+//   যায় — admin সেগুলো news_categories / news_subcategories টেবিলে
+//   রাখে (news.category_id শুধু প্রথম/primary ক্যাটাগরিটি রাখে)।
+//   এখন থেকে frontend-এর query-গুলো এই junction টেবিলও দেখবে, তাই
+//   multi-select করা সংবাদ তার প্রতিটি ক্যাটাগরি/সাব-ক্যাটাগরির
+//   পেজে দেখাবে। টেবিলটি না থাকলে এখানেই তৈরি হবে এবং দিনে একবার
+//   primary category থেকে backfill হবে — যাতে পুরোনো সংবাদও ঠিক থাকে।
+// ============================================================
+$GLOBALS['__newsCategoriesReady'] = false;
+try {
+    $pdo->exec("CREATE TABLE IF NOT EXISTS news_categories (news_id INT NOT NULL, category_id INT NOT NULL, PRIMARY KEY (news_id, category_id), INDEX idx_nc_cat (category_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    $__ncExists = $pdo->query("SHOW TABLES LIKE 'news_categories'")->fetch();
+    if (!empty($__ncExists)) {
+        $GLOBALS['__newsCategoriesReady'] = true;
+        // দিনে একবার backfill: news.category_id থেকে junction row না থাকলে যোগ হবে
+        $__ncFlag = __DIR__ . '/cache_tr/.nc_sync_' . date('Ymd');
+        if (!file_exists($__ncFlag)) {
+            try { $pdo->exec("ALTER TABLE news_categories ADD INDEX idx_nc_cat (category_id)"); } catch (Exception $e2) {}
+            $pdo->exec("INSERT IGNORE INTO news_categories (news_id, category_id) SELECT id, category_id FROM news WHERE category_id IS NOT NULL AND category_id > 0");
+            if (!is_dir(dirname($__ncFlag))) @mkdir(dirname($__ncFlag), 0775, true);
+            @file_put_contents($__ncFlag, '1');
+        }
+    }
+} catch (Exception $e) {}
 
 // ============================================================
 //   ★ v7.28 DUPLICATE-CATEGORY MERGE — dropdown-এ "একই ক্যাটাগরি বারবার"
@@ -1611,6 +1637,48 @@ unset($__seenCatKeys, $__crow, $__ckey);
  $catIdMap = [];
 foreach ($pdo->query("SELECT id, name FROM categories")->fetchAll() as $c) { $catIdMap[$c['id']] = $c['name']; }
 
+// ============================================================
+//   ★ v7.31 MULTI-CATEGORY QUERY HELPERS
+//   ক্যাটাগরির নাম (variant/ডুপ্লিকেট নামসহ) থেকে তার সব id বের
+//   করে SQL condition বানায়: সংবাদটির primary category হোক বা
+//   news_categories junction-এ নির্বাচিত যেকোনো ক্যাটাগরি হোক —
+//   দুই ক্ষেত্রেই সংবাদটি সেই ক্যাটাগরির পেজে দেখাবে।
+// ============================================================
+if (!function_exists('news_cat_ids_for')) {
+    function news_cat_ids_for($catName, $catList) {
+        $ids = [];
+        $nk = cat_norm_key((string)$catName);
+        if ($nk === '') return $ids;
+        foreach ($catList as $cc) {
+            $ck = cat_norm_key((string)($cc['name'] ?? ''));
+            if ($ck !== '' && $ck === $nk) $ids[] = (int)$cc['id'];
+        }
+        return $ids;
+    }
+}
+if (!function_exists('news_multi_cat_sql')) {
+    // ফেরত দেওয়া fragment-এ ঠিক একটি ? থাকে (ক্যাটাগরির নাম) —
+    // execute() params-এ শুধু নামটি push করলেই হবে।
+    function news_multi_cat_sql($catName, $catList) {
+        $ids = news_cat_ids_for($catName, $catList);
+        if (empty($ids) || empty($GLOBALS['__newsCategoriesReady'])) return "c.name = ?";
+        return "(c.name = ? OR n.id IN (SELECT news_id FROM news_categories WHERE category_id IN (" . implode(',', $ids) . ")))";
+    }
+}
+if (!function_exists('news_related_cat_sql')) {
+    // Related news: বর্তমান সংবাদের যেকোনো নির্বাচিত ক্যাটাগরির
+    // অন্য সংবাদগুলোকে "সম্পর্কিত সংবাদ" হিসেবে দেখাবে।
+    function news_related_cat_sql($newsId, $primaryName) {
+        if (!empty($GLOBALS['__newsCategoriesReady'])) {
+            $newsId = (int)$newsId;
+            if ($newsId > 0) {
+                return "(c.name = ? OR n.id IN (SELECT news_id FROM news_categories WHERE category_id IN (SELECT category_id FROM news_categories WHERE news_id = " . $newsId . ")))";
+            }
+        }
+        return "c.name = ?";
+    }
+}
+
 // Breaking News: Valid for 10 days only (older breaking news will not show), no future dates
  $breakingData = array_map(function($b){ return ['id'=>$b['id'],'text'=>$b['text'],'time'=>$b['created_at']]; }, $pdo->query("SELECT * FROM breaking_news WHERE created_at >= '{$__php10DaysAgo}' ORDER BY created_at DESC")->fetchAll());
 
@@ -1640,7 +1708,14 @@ try {
 try {
     // ★ v7.28 FIX: একই visible নামের গণনা একত্রিত — আগে duplicate variant-এ
     //   count ভাগ হয়ে যেত (একটায় সংখ্যা, আরেকটায় 0 দেখাত)।
-    $cntStmt = $pdo->query("SELECT c.id, c.name, COUNT(n.id) as cnt FROM categories c LEFT JOIN news n ON n.category_id = c.id AND n.status = 'published' GROUP BY c.id, c.name");
+    // ★ v7.31 MULTI-CATEGORY FIX: কাউন্ট এখন news_categories junction-ও
+    //   দেখে — একটি সংবাদে একাধিক ক্যাটাগরি নির্বাচিত থাকলে প্রতিটি
+    //   ক্যাটাগরির নেভ/সাইডবার কাউন্টে সেটি গণনা হবে।
+    if (!empty($GLOBALS['__newsCategoriesReady'])) {
+        $cntStmt = $pdo->query("SELECT c.id, c.name, COUNT(DISTINCT CASE WHEN n.status = 'published' THEN n.id END) as cnt FROM categories c LEFT JOIN news_categories nc ON nc.category_id = c.id LEFT JOIN news n ON n.id = nc.news_id GROUP BY c.id, c.name");
+    } else {
+        $cntStmt = $pdo->query("SELECT c.id, c.name, COUNT(n.id) as cnt FROM categories c LEFT JOIN news n ON n.category_id = c.id AND n.status = 'published' GROUP BY c.id, c.name");
+    }
     $__cntByNorm = []; $__cntNameMap = [];
     foreach ($cntStmt->fetchAll() as $r) {
         $__nkey = cat_norm_key($r['name']);
@@ -1666,12 +1741,24 @@ if (!empty($categories)) {
         $__ulast = $catVisits[$__ucn] ?? null;
         try {
             if ($__ulast) {
-                $__ustmt = $pdo->prepare("SELECT COUNT(*) FROM news WHERE category_id = ? AND status = 'published' AND created_at > ?");
-                $__ustmt->execute([$__ucid, $__ulast]);
+                if (!empty($GLOBALS['__newsCategoriesReady'])) {
+                    // ★ v7.31: junction-সহ গোনা — multi-category সংবাদ
+                    //   তার প্রতিটি নির্বাচিত ক্যাটাগরির unread badge-এ ধরা পড়বে।
+                    $__ustmt = $pdo->prepare("SELECT COUNT(*) FROM news WHERE (category_id = ? OR id IN (SELECT news_id FROM news_categories WHERE category_id = ?)) AND status = 'published' AND created_at > ?");
+                    $__ustmt->execute([$__ucid, $__ucid, $__ulast]);
+                } else {
+                    $__ustmt = $pdo->prepare("SELECT COUNT(*) FROM news WHERE category_id = ? AND status = 'published' AND created_at > ?");
+                    $__ustmt->execute([$__ucid, $__ulast]);
+                }
                 $catUnreadCounts[$__ucn] = (int)$__ustmt->fetchColumn();
             } else {
-                $__ustmt = $pdo->prepare("SELECT COUNT(*) FROM news WHERE category_id = ? AND status = 'published' AND created_at >= ?");
-                $__ustmt->execute([$__ucid, date('Y-m-d H:i:s', strtotime('-7 days'))]);
+                if (!empty($GLOBALS['__newsCategoriesReady'])) {
+                    $__ustmt = $pdo->prepare("SELECT COUNT(*) FROM news WHERE (category_id = ? OR id IN (SELECT news_id FROM news_categories WHERE category_id = ?)) AND status = 'published' AND created_at >= ?");
+                    $__ustmt->execute([$__ucid, $__ucid, date('Y-m-d H:i:s', strtotime('-7 days'))]);
+                } else {
+                    $__ustmt = $pdo->prepare("SELECT COUNT(*) FROM news WHERE category_id = ? AND status = 'published' AND created_at >= ?");
+                    $__ustmt->execute([$__ucid, date('Y-m-d H:i:s', strtotime('-7 days'))]);
+                }
                 $catUnreadCounts[$__ucn] = (int)$__ustmt->fetchColumn();
             }
         } catch (Exception $e) {
@@ -1796,7 +1883,7 @@ if (empty($homeCatPanels)) {
 
  $homePanelData = [];
 foreach ($homeCatPanels as $hcp) {
-    $hpStmt = $pdo->prepare("SELECT n.*, c.name as category_name, sc.name as subcategory_name, sc.id as subcategory_id FROM news n LEFT JOIN categories c ON n.category_id = c.id LEFT JOIN (SELECT news_id, subcategory_id FROM news_subcategories GROUP BY news_id) nsc ON n.id = nsc.news_id LEFT JOIN subcategories sc ON nsc.subcategory_id = sc.id WHERE c.name = ? AND n.status = 'published'{$dateLimitSQL} ORDER BY n.created_at DESC LIMIT 5");
+    $hpStmt = $pdo->prepare("SELECT n.*, c.name as category_name, sc.name as subcategory_name, sc.id as subcategory_id FROM news n LEFT JOIN categories c ON n.category_id = c.id LEFT JOIN (SELECT news_id, subcategory_id FROM news_subcategories GROUP BY news_id) nsc ON n.id = nsc.news_id LEFT JOIN subcategories sc ON nsc.subcategory_id = sc.id WHERE " . news_multi_cat_sql($hcp['name'], $categories) . " AND n.status = 'published'{$dateLimitSQL} ORDER BY n.created_at DESC LIMIT 5");
     $hpStmt->execute([$hcp['name']]);
     $homePanelData[$hcp['name']] = ['info' => $hcp, 'items' => array_map(function($row) { $row['subcategory'] = $row['subcategory_name'] ?? ''; return $row; }, array_map('safeMapNewsKeys', $hpStmt->fetchAll()))];
 }
@@ -1818,6 +1905,30 @@ if ($page === 'single') {
         $row = safeMapNewsKeys($row);
         $row['subcategory'] = $row['subcategory_name'] ?? '';
         $singleNews = $row;
+        // ★ v7.31 MULTI-CATEGORY FIX: সংবাদটির নির্বাচিত সব ক্যাটাগরি ও
+        //   সাব-ক্যাটাগরি আনা হচ্ছে — single পেজের breadcrumb-এ সবগুলো
+        //   badge হিসেবে দেখানো হবে (আগে শুধু প্রথমটি দেখাত)।
+        $singleNews['all_categories'] = [];
+        $singleNews['all_subcategories'] = [];
+        if (!empty($GLOBALS['__newsCategoriesReady'])) {
+            try {
+                $__snCatStmt = $pdo->prepare("SELECT c.name FROM news_categories nc JOIN categories c ON c.id = nc.category_id WHERE nc.news_id = ? ORDER BY nc.category_id ASC");
+                $__snCatStmt->execute([(int)$singleNews['id']]);
+                $__snCatNames = $__snCatStmt->fetchAll(PDO::FETCH_COLUMN);
+                if (!empty($singleNews['category'])) {
+                    // primary ক্যাটাগরি সবার আগে, তারপর বাকি নির্বাচিতগুলো
+                    $__snCatNames = array_values(array_unique(array_merge([$singleNews['category']], $__snCatNames)));
+                }
+                $singleNews['all_categories'] = $__snCatNames;
+            } catch (Exception $e) { $singleNews['all_categories'] = []; }
+            try {
+                $__snSubStmt = $pdo->prepare("SELECT s.id, s.name FROM news_subcategories ns JOIN subcategories s ON s.id = ns.subcategory_id WHERE ns.news_id = ? ORDER BY ns.subcategory_id ASC");
+                $__snSubStmt->execute([(int)$singleNews['id']]);
+                $singleNews['all_subcategories'] = $__snSubStmt->fetchAll(PDO::FETCH_ASSOC);
+            } catch (Exception $e) { $singleNews['all_subcategories'] = []; }
+        }
+        if (empty($singleNews['all_categories']) && !empty($singleNews['category'])) $singleNews['all_categories'] = [$singleNews['category']];
+        if (empty($singleNews['all_subcategories']) && !empty($singleNews['subcategory'])) $singleNews['all_subcategories'] = [['id' => (int)($singleNews['subcategory_id'] ?? 0), 'name' => $singleNews['subcategory']]];
         $singleRelatedTags = !empty($singleNews['tags']) ? array_filter(array_map('trim', explode(',', $singleNews['tags']))) : [];
         $related = [];
         if (!empty($singleRelatedTags)) {
@@ -1829,7 +1940,7 @@ if ($page === 'single') {
             $related = array_map(function($row) { $row['subcategory'] = $row['subcategory_name'] ?? ''; return $row; }, array_map('safeMapNewsKeys', $stmt2->fetchAll()));
         }
         if (empty($related)) {
-            $stmt2 = $pdo->prepare("SELECT n.*, c.name as category_name, sc.name as subcategory_name, sc.id as subcategory_id FROM news n LEFT JOIN categories c ON n.category_id = c.id LEFT JOIN (SELECT news_id, subcategory_id FROM news_subcategories GROUP BY news_id) nsc ON n.id = nsc.news_id LEFT JOIN subcategories sc ON nsc.subcategory_id = sc.id WHERE n.id != ? AND c.name = ? AND n.status = 'published'{$dateLimitSQL} ORDER BY n.created_at DESC LIMIT 3");
+            $stmt2 = $pdo->prepare("SELECT n.*, c.name as category_name, sc.name as subcategory_name, sc.id as subcategory_id FROM news n LEFT JOIN categories c ON n.category_id = c.id LEFT JOIN (SELECT news_id, subcategory_id FROM news_subcategories GROUP BY news_id) nsc ON n.id = nsc.news_id LEFT JOIN subcategories sc ON nsc.subcategory_id = sc.id WHERE n.id != ? AND " . news_related_cat_sql($singleNews['id'], $singleNews['category']) . " AND n.status = 'published'{$dateLimitSQL} ORDER BY n.created_at DESC LIMIT 3");
             $stmt2->execute([$singleNews['id'], $singleNews['category']]);
             $related = array_map(function($row) { $row['subcategory'] = $row['subcategory_name'] ?? ''; return $row; }, array_map('safeMapNewsKeys', $stmt2->fetchAll()));
         }
@@ -1839,7 +1950,10 @@ if ($page === 'single') {
     $sql = "SELECT n.*, c.name as category_name, sc.name as subcategory_name, sc.id as subcategory_id FROM news n LEFT JOIN categories c ON n.category_id = c.id LEFT JOIN (SELECT news_id, subcategory_id FROM news_subcategories GROUP BY news_id) nsc ON n.id = nsc.news_id LEFT JOIN subcategories sc ON nsc.subcategory_id = sc.id WHERE n.status = 'published'";
     $countSql = "SELECT COUNT(*) FROM news n LEFT JOIN categories c ON n.category_id = c.id WHERE n.status = 'published'";
     $params = [];
-    if ($currentCat) { $sql .= " AND c.name = ?"; $countSql .= " AND c.name = ?"; $params[] = $currentCat; }
+    // ★ v7.31 MULTI-CATEGORY FIX: সংবাদটি তার প্রথম (primary) ক্যাটাগরি ছাড়াও
+    //   news_categories junction-এ নির্বাচিত যেকোনো ক্যাটাগরিতে থাকলে সেই
+    //   ক্যাটাগরির পেজেও দেখাবে (banner + শীর্ষ সংবাদ + grid + pagination)।
+    if ($currentCat) { $__mcatCond = news_multi_cat_sql($currentCat, $categories); $sql .= " AND " . $__mcatCond; $countSql .= " AND " . $__mcatCond; $params[] = $currentCat; }
     // ★ FIX: ট্যাগ ক্লিক (?q=ট্যাগ) কাজ করার জন্য n.tags কলামও সার্চে যোগ করা হলো —
     //   আগে শুধু title/content খোঁজা হতো, তাই ট্যাগের নাম শিরোনামে না থাকলে কিছুই মেলে না।
     if ($searchQuery) { $sql .= " AND (n.title LIKE ? OR n.content LIKE ? OR n.tags LIKE ?)"; $countSql .= " AND (n.title LIKE ? OR n.content LIKE ? OR n.tags LIKE ?)"; $params[] = "%$searchQuery%"; $params[] = "%$searchQuery%"; $params[] = "%$searchQuery%"; }
@@ -3418,10 +3532,21 @@ $EPAPER_URL = 'epaper.php';
 ?>
 <article class="single-wrap">
 <div style="margin-bottom:10px;">
-<a href="?cat=<?= urlencode($singleNews['category']) ?>" class="cb"><?= htmlspecialchars(en_label($singleNews['category'])) ?></a>
-<?php $__snCatKey = cat_norm_key($singleNews['category'] ?? ''); $__snSubKey = cat_norm_key($singleNews['subcategory']); if (!empty($singleNews['subcategory']) && $__snSubKey !== $__snCatKey): ?>
-<a href="?cat=<?= urlencode($singleNews['category']) ?>&sub=<?= (int)$singleNews['subcategory_id'] ?>" class="cb" style="background:var(--gold);color:#000;margin-left:5px;text-transform:capitalize;"><?= htmlspecialchars($singleNews['subcategory']) ?></a>
-<?php endif; ?>
+<?php
+// ★ v7.31 MULTI-CATEGORY FIX: সংবাদে একাধিক ক্যাটাগরি নির্বাচিত থাকলে
+//   breadcrumb-এ সবগুলো দেখাবে (আগে শুধু প্রথমটি দেখাত)।
+$__snCats = !empty($singleNews['all_categories']) ? $singleNews['all_categories'] : (array)($singleNews['category'] ?? '');
+foreach ($__snCats as $__snCi => $__snCn): if ($__snCn === '' || $__snCn === null) continue; ?>
+<a href="?cat=<?= urlencode($__snCn) ?>" class="cb"<?= $__snCi > 0 ? ' style="margin-left:5px"' : '' ?>><?= htmlspecialchars(en_label($__snCn)) ?></a>
+<?php endforeach; ?>
+<?php
+// ★ v7.31: নির্বাচিত সব সাব-ক্যাটাগরি golden badge হিসেবে দেখাবে
+$__snSubs = $singleNews['all_subcategories'] ?? [];
+$__snCatKeys = [];
+foreach ($__snCats as $__snCn2) { $k = cat_norm_key((string)$__snCn2); if ($k !== '') $__snCatKeys[$k] = true; }
+foreach ($__snSubs as $__snSb): if (empty($__snSb['name'])) continue; if (isset($__snCatKeys[cat_norm_key((string)$__snSb['name'])])) continue; ?>
+<a href="?cat=<?= urlencode($__snCats[0] ?? ($singleNews['category'] ?? '')) ?>&sub=<?= (int)$__snSb['id'] ?>" class="cb" style="background:var(--gold);color:#000;margin-left:5px;text-transform:capitalize;"><?= htmlspecialchars($__snSb['name']) ?></a>
+<?php endforeach; ?>
 </div>
 
 <!-- মূল টাইটেল এখানে দেখাবে (পরিবর্তন করা হবে না) -->

@@ -659,7 +659,7 @@ try { $totalAds = (int)$pdo->query("SELECT COUNT(*) FROM advertisements")->fetch
 try { $activeAds = (int)$pdo->query("SELECT COUNT(*) FROM advertisements WHERE is_active=1")->fetchColumn(); } catch (Exception $e) {}
 try { $ast = $pdo->query("SELECT COALESCE(SUM(clicks),0) as tc, COALESCE(SUM(impressions),0) as ti FROM advertisements")->fetch(); $totalClicks = (int)$ast["tc"]; $totalImpressions = (int)$ast["ti"]; } catch (Exception $e) {}
 
-try { $recentNews = $pdo->query("SELECT n.id,n.title,n.status,n.is_featured,n.created_at,n.updated_at,c.name as category_name,GROUP_CONCAT(DISTINCT sc.name SEPARATOR ', ') as subcategory_name FROM news n LEFT JOIN categories c ON n.category_id=c.id LEFT JOIN news_subcategories ns ON n.id=ns.news_id LEFT JOIN subcategories sc ON ns.subcategory_id=sc.id GROUP BY n.id ORDER BY n.created_at DESC LIMIT 8")->fetchAll(); } catch (Exception $e) { try { $recentNews = $pdo->query("SELECT n.id,n.title,n.status,n.is_featured,n.created_at,n.updated_at,c.name as category_name FROM news n LEFT JOIN categories c ON n.category_id=c.id ORDER BY n.created_at DESC LIMIT 8")->fetchAll(); } catch (Exception $e2) { $recentNews = []; } }
+try { $recentNews = $pdo->query("SELECT n.id,n.title,n.status,n.is_featured,n.created_at,n.updated_at,c.name as category_name,GROUP_CONCAT(DISTINCT sc.name SEPARATOR ', ') as subcategory_name, GROUP_CONCAT(DISTINCT c2.name ORDER BY c2.name SEPARATOR ', ') as all_categories FROM news n LEFT JOIN categories c ON n.category_id=c.id LEFT JOIN news_categories nc ON n.id=nc.news_id LEFT JOIN categories c2 ON nc.category_id=c2.id LEFT JOIN news_subcategories ns ON n.id=ns.news_id LEFT JOIN subcategories sc ON ns.subcategory_id=sc.id GROUP BY n.id ORDER BY n.created_at DESC LIMIT 8")->fetchAll(); } catch (Exception $e) { try { $recentNews = $pdo->query("SELECT n.id,n.title,n.status,n.is_featured,n.created_at,n.updated_at,c.name as category_name FROM news n LEFT JOIN categories c ON n.category_id=c.id ORDER BY n.created_at DESC LIMIT 8")->fetchAll(); } catch (Exception $e2) { $recentNews = []; } }
 try { $catStats = $pdo->query("SELECT c.name, COUNT(n.id) as cnt FROM categories c LEFT JOIN news n ON c.id=n.category_id GROUP BY c.id ORDER BY cnt DESC LIMIT 10")->fetchAll(); } catch (Exception $e) { $catStats = []; }
 
  $allSubcategories = [];
@@ -667,6 +667,9 @@ try { $subRows = $pdo->query("SELECT s.*, c.name as category_name FROM subcatego
 
 if (!function_exists('getNewsSubcategoryIds')) { function getNewsSubcategoryIds($pdo, $nid) { try { $s = $pdo->prepare("SELECT subcategory_id FROM news_subcategories WHERE news_id=?"); $s->execute([$nid]); return array_column($s->fetchAll(), 'subcategory_id'); } catch (Exception $e) { return []; } } }
 if (!function_exists('saveNewsSubcategories')) { function saveNewsSubcategories($pdo, $nid, $sids) { $pdo->prepare("DELETE FROM news_subcategories WHERE news_id=?")->execute([$nid]); if (!is_array($sids)) $sids = []; if (!empty($sids)) { $st = $pdo->prepare("INSERT IGNORE INTO news_subcategories (news_id,subcategory_id) VALUES (?,?)"); foreach ($sids as $sid) { $sid = (int)$sid; if ($sid > 0) $st->execute([$nid, $sid]); } } } }
+if (!function_exists('getNewsCategoryIds')) { function getNewsCategoryIds($pdo, $nid) { try { $s = $pdo->prepare("SELECT category_id FROM news_categories WHERE news_id=?"); $s->execute([$nid]); return array_map('intval', array_column($s->fetchAll(), 'category_id')); } catch (Exception $e) { return []; } } }
+if (!function_exists('validNewsCategoryIds')) { function validNewsCategoryIds($pdo, $cids) { if (!is_array($cids)) return []; $ids = []; foreach ($cids as $c) { $c = (int)$c; if ($c > 0 && !in_array($c, $ids)) $ids[] = $c; } if (empty($ids)) return []; try { $ph = implode(",", array_fill(0, count($ids), "?")); $st = $pdo->prepare("SELECT id FROM categories WHERE id IN ($ph)"); $st->execute($ids); $dbIds = array_map('intval', array_column($st->fetchAll(), 'id')); return array_values(array_filter($ids, function ($i) use ($dbIds) { return in_array($i, $dbIds); })); } catch (Exception $e) { return []; } } }
+if (!function_exists('saveNewsCategories')) { function saveNewsCategories($pdo, $nid, $cids) { $pdo->prepare("DELETE FROM news_categories WHERE news_id=?")->execute([$nid]); if (!is_array($cids)) $cids = []; if (!empty($cids)) { $st = $pdo->prepare("INSERT IGNORE INTO news_categories (news_id,category_id) VALUES (?,?)"); foreach ($cids as $cid) { $cid = (int)$cid; if ($cid > 0) $st->execute([$nid, $cid]); } } } }
 if (!function_exists('loadSettings')) { function loadSettings($pdo, $keys) { $v = []; try { $in = implode(",", array_fill(0, count($keys), "?")); $st = $pdo->prepare("SELECT setting_key,setting_value FROM site_settings WHERE setting_key IN ($in)"); $st->execute($keys); $rows = $st->fetchAll(PDO::FETCH_KEY_PAIR); foreach ($keys as $k) { $v[$k] = $rows[$k] ?? ""; } } catch (Exception $e) { foreach ($keys as $k) { $v[$k] = ""; } } return $v; } }
 if (!function_exists('saveSettings')) {
     function saveSettings($pdo, $data) {
@@ -836,11 +839,17 @@ try { $pdo->exec("ALTER TABLE news ADD COLUMN is_breaking TINYINT(1) NOT NULL DE
 // Add news_id column to breaking_news table - links breaking entries to their source news for auto sync
 try { $pdo->exec("ALTER TABLE breaking_news ADD COLUMN news_id INT DEFAULT NULL"); } catch (PDOException $e) {}
 try { $pdo->exec("ALTER TABLE breaking_news ADD INDEX idx_brk_news_id (news_id)"); } catch (PDOException $e) {}
+// ★ Multiple Categories (user request): junction table linking each news to EVERY selected
+// category. news.category_id keeps the first/primary category so the public site and all
+// existing queries keep working unchanged; news_categories stores the full selection.
+try { $pdo->exec("CREATE TABLE IF NOT EXISTS news_categories (news_id INT NOT NULL, category_id INT NOT NULL, PRIMARY KEY (news_id, category_id))"); } catch (PDOException $e) {}
+// Backfill (idempotent, runs cheap on every load): existing news keep their current category.
+try { $pdo->exec("INSERT IGNORE INTO news_categories (news_id, category_id) SELECT id, category_id FROM news WHERE category_id IS NOT NULL AND category_id > 0"); } catch (PDOException $e) {}
 
  $categories = [];
 try { $categories = $pdo->query("SELECT id, name FROM categories ORDER BY name ASC")->fetchAll(); } catch (Exception $e) {}
 
- $addError = ""; $addSuccess = ""; $addData = ["title" => "", "headline" => "", "slug" => "", "content" => "", "image" => "", "tags" => "", "category_id" => "", "subcategories" => [], "author" => $fullName, "status" => "draft", "is_featured" => 0, "is_breaking" => 0, "created_at" => ""];
+ $addError = ""; $addSuccess = ""; $addData = ["title" => "", "headline" => "", "slug" => "", "content" => "", "image" => "", "tags" => "", "category_id" => "", "categories" => [], "subcategories" => [], "author" => $fullName, "status" => "draft", "is_featured" => 0, "is_breaking" => 0, "created_at" => ""];
 
 if ($section === "add" && $_SERVER["REQUEST_METHOD"] === "POST") {
     if (!verifyCSRF()) { $addError = "Token mismatch."; }
@@ -852,7 +861,13 @@ if ($section === "add" && $_SERVER["REQUEST_METHOD"] === "POST") {
         if ($addData["headline"] === "") $addData["headline"] = $addData["title"];
         $addData["content"] = $_POST["content"] ?? "";
         $addData["tags"] = trim($_POST["tags"] ?? "");
-        $addData["category_id"] = $_POST["category_id"] ?? "";
+        // ★ Multiple categories: checkboxes post categories[] in DOM order; the first valid one
+        // is also written to the legacy news.category_id column (primary category).
+        $addData["categories"] = $_POST["categories"] ?? [];
+        if (!is_array($addData["categories"])) $addData["categories"] = explode(",", $addData["categories"]);
+        if (empty($addData["categories"]) && !empty($_POST["category_id"])) $addData["categories"] = [$_POST["category_id"]];
+        $addData["categories"] = validNewsCategoryIds($pdo, $addData["categories"]);
+        $addData["category_id"] = $addData["categories"][0] ?? "";
         $addData["subcategories"] = $_POST["subcategories"] ?? [];
         if (!is_array($addData["subcategories"])) $addData["subcategories"] = explode(",", $addData["subcategories"]);
         $addData["author"] = trim($_POST["author"] ?? $fullName);
@@ -890,6 +905,7 @@ if ($section === "add" && $_SERVER["REQUEST_METHOD"] === "POST") {
                         ->execute([$addData["title"], $addData["headline"], $addData["slug"], $addData["content"], $addData["image"], $addData["tags"], !empty($addData["category_id"]) ? (int)$addData["category_id"] : null, $firstSubId, $addData["author"], $addData["status"], $addData["is_featured"], $addData["is_breaking"], $news_created_at, date('Y-m-d H:i:s')]);
                     $nid = $pdo->lastInsertId();
                     saveNewsSubcategories($pdo, $nid, $addData["subcategories"]);
+                    saveNewsCategories($pdo, $nid, $addData["categories"]);
                     
                     // Breaking News Sync (Add): if checkbox is on, insert news title into breaking_news table so frontend ticker shows it instantly
                     if ($addData["is_breaking"]) {
@@ -922,6 +938,9 @@ if ($section === "edit") {
     $er = $pdo->prepare("SELECT * FROM news WHERE id=?"); $er->execute([$eid]); $er = $er->fetch();
     if (!$er) { header("Location: ?page=admin_dashboard&section=manage"); exit; }
     $esi = getNewsSubcategoryIds($pdo, $eid);
+    // ★ Multiple categories: load every linked category; legacy rows fall back to the single column.
+    $ecats = getNewsCategoryIds($pdo, $eid);
+    if (empty($ecats) && !empty($er["category_id"])) $ecats = [(int)$er["category_id"]];
     // ★ FIX (duplicate news on refresh): PRG flash — after a successful update the POST handler
     // redirects back here with ?msg=..., so the success message survives the redirect but the
     // POST request itself is gone (refreshing the page can no longer re-submit the update).
@@ -933,7 +952,7 @@ if ($section === "edit") {
     if ($__brkCheck === 0) {
         try { $__brkRow = $pdo->prepare("SELECT id FROM breaking_news WHERE news_id=? LIMIT 1"); $__brkRow->execute([$eid]); if ($__brkRow->fetch()) $__brkCheck = 1; } catch (Exception $e) {}
     }
-    $editData = ["id" => $er["id"], "title" => $er["title"], "headline" => $er["headline"] ?? "", "slug" => $er["slug"], "content" => $er["content"], "image" => $er["image"] ?? "", "tags" => $er["tags"] ?? "", "category_id" => $er["category_id"] ?? "", "subcategories" => $esi, "author" => $er["author"] ?? $fullName, "status" => $er["status"], "is_featured" => $er["is_featured"] ?? 0, "is_breaking" => $__brkCheck, "created_at" => $er["created_at"] ?? ""];
+    $editData = ["id" => $er["id"], "title" => $er["title"], "headline" => $er["headline"] ?? "", "slug" => $er["slug"], "content" => $er["content"], "image" => $er["image"] ?? "", "tags" => $er["tags"] ?? "", "category_id" => $er["category_id"] ?? "", "categories" => $ecats, "subcategories" => $esi, "author" => $er["author"] ?? $fullName, "status" => $er["status"], "is_featured" => $er["is_featured"] ?? 0, "is_breaking" => $__brkCheck, "created_at" => $er["created_at"] ?? ""];
     if ($_SERVER["REQUEST_METHOD"] === "POST") {
         if (!verifyCSRF()) { $editError = "Token mismatch."; }
         else {
@@ -944,7 +963,12 @@ if ($section === "edit") {
             if ($editData["headline"] === "") $editData["headline"] = $editData["title"];
             $editData["content"] = $_POST["content"] ?? "";
             $editData["tags"] = trim($_POST["tags"] ?? "");
-            $editData["category_id"] = $_POST["category_id"] ?? "";
+            // ★ Multiple categories: same rule as Add — categories[] in DOM order, first = primary.
+            $editData["categories"] = $_POST["categories"] ?? [];
+            if (!is_array($editData["categories"])) $editData["categories"] = explode(",", $editData["categories"]);
+            if (empty($editData["categories"]) && !empty($_POST["category_id"])) $editData["categories"] = [$_POST["category_id"]];
+            $editData["categories"] = validNewsCategoryIds($pdo, $editData["categories"]);
+            $editData["category_id"] = $editData["categories"][0] ?? "";
             $editData["subcategories"] = $_POST["subcategories"] ?? [];
             if (!is_array($editData["subcategories"])) $editData["subcategories"] = explode(",", $editData["subcategories"]);
             $editData["author"] = trim($_POST["author"] ?? $fullName);
@@ -1004,6 +1028,7 @@ if ($section === "edit") {
                         $pdo->prepare("UPDATE news SET title=?, headline=?, slug=?, content=?, image=?, tags=?, category_id=?, subcategory_id=?, author=?, status=?, is_featured=?, is_breaking=?, created_at=?, updated_at=IF(updated_at_manual=1, updated_at, ?) WHERE id=?")
                             ->execute([$editData["title"], $editData["headline"], $editData["slug"], $editData["content"], $editData["image"], $editData["tags"], !empty($editData["category_id"]) ? (int)$editData["category_id"] : null, $firstSubId, $editData["author"], $editData["status"], $editData["is_featured"], $editData["is_breaking"], $news_created_at, date('Y-m-d H:i:s'), $eid]);
                         saveNewsSubcategories($pdo, $eid, $editData["subcategories"]);
+                        saveNewsCategories($pdo, $eid, $editData["categories"]);
                         
                         // Breaking News Sync (Edit): keep breaking_news table in sync with checkbox state and title changes
                         try {
@@ -1064,6 +1089,7 @@ if ($section === "manage") {
         if (hash_equals($_SESSION["csrf_token"] ?? "", $_GET["dtoken"])) { 
             $di = (int)$_GET["delete"]; 
             $pdo->prepare("DELETE FROM news_subcategories WHERE news_id=?")->execute([$di]); 
+            try { $pdo->prepare("DELETE FROM news_categories WHERE news_id=?")->execute([$di]); } catch (PDOException $ncDelErr) {} 
             // Delete linked breaking_news entry when news is deleted (auto cleanup)
             try { $pdo->prepare("DELETE FROM breaking_news WHERE news_id=?")->execute([$di]); } catch (PDOException $bDelErr) {}
             $dr = $pdo->prepare("SELECT image FROM news WHERE id=?"); 
@@ -1117,7 +1143,7 @@ if ($section === "manage") {
     if ($manageFilter === "published") $cs .= " AND n.status='published'"; elseif ($manageFilter === "draft") $cs .= " AND n.status='draft'"; elseif ($manageFilter === "featured") $cs .= " AND n.is_featured=1";
     if ($manageSearch) { $cs .= " AND (n.title LIKE ? OR n.content LIKE ?)"; $mp[] = "%$manageSearch%"; $mp[] = "%$manageSearch%"; }
     $cst = $pdo->prepare($cs); $cst->execute($mp); $totalManageResults = (int)$cst->fetchColumn(); $totalPages = max(1, ceil($totalManageResults / $perPage)); if ($currentPage > $totalPages) $currentPage = $totalPages; $offset = ($currentPage - 1) * $perPage;
-    $ms = "SELECT n.*,c.name as category_name,GROUP_CONCAT(DISTINCT sc.name SEPARATOR ', ') as subcategory_name FROM news n LEFT JOIN categories c ON n.category_id=c.id LEFT JOIN news_subcategories ns ON n.id=ns.news_id LEFT JOIN subcategories sc ON ns.subcategory_id=sc.id WHERE 1=1";
+    $ms = "SELECT n.*,c.name as category_name,GROUP_CONCAT(DISTINCT sc.name SEPARATOR ', ') as subcategory_name, GROUP_CONCAT(DISTINCT c2.name ORDER BY c2.name SEPARATOR ', ') as all_categories FROM news n LEFT JOIN categories c ON n.category_id=c.id LEFT JOIN news_categories nc ON n.id=nc.news_id LEFT JOIN categories c2 ON nc.category_id=c2.id LEFT JOIN news_subcategories ns ON n.id=ns.news_id LEFT JOIN subcategories sc ON ns.subcategory_id=sc.id WHERE 1=1";
     if ($manageFilter === "published") $ms .= " AND n.status='published'"; elseif ($manageFilter === "draft") $ms .= " AND n.status='draft'"; elseif ($manageFilter === "featured") $ms .= " AND n.is_featured=1";
     if ($manageSearch) $ms .= " AND (n.title LIKE ? OR n.content LIKE ?)"; $ms .= " GROUP BY n.id ORDER BY COALESCE(n.updated_at, n.created_at) DESC LIMIT $perPage OFFSET $offset"; $st = $pdo->prepare($ms); $st->execute($mp); $manageNews = $st->fetchAll();
 }
@@ -1158,6 +1184,10 @@ if ($section === "categories" && $_SERVER["REQUEST_METHOD"] === "POST") {
                 $pdo->prepare("UPDATE news SET subcategory_id=NULL WHERE subcategory_id IN ($ph)")->execute($sia);
             }
             $pdo->prepare("DELETE FROM subcategories WHERE category_id=?")->execute([$ci]);
+            // ★ Multiple categories: drop links to the deleted category, then re-point each affected
+            // news at its next remaining linked category — only news with no other category end up uncategorized.
+            try { $pdo->prepare("DELETE FROM news_categories WHERE category_id=?")->execute([$ci]); } catch (PDOException $ncCatDelErr) {}
+            try { $pdo->prepare("UPDATE news n LEFT JOIN (SELECT news_id, MIN(category_id) AS mc FROM news_categories WHERE category_id <> ? GROUP BY news_id) x ON x.news_id = n.id SET n.category_id = x.mc WHERE n.category_id = ?")->execute([$ci, $ci]); } catch (PDOException $ncCatReErr) { $pdo->prepare("UPDATE news SET category_id=NULL WHERE category_id=?")->execute([$ci]); }
             $pdo->prepare("UPDATE news SET category_id=NULL WHERE category_id=?")->execute([$ci]);
             $pdo->prepare("DELETE FROM categories WHERE id=?")->execute([$ci]);
             $catSuccess = "Category deleted successfully. Associated news moved to uncategorized.";
@@ -1943,6 +1973,32 @@ a.stat-card:hover .stat-label{color:var(--blue)}
 @keyframes tagPop { from { transform: scale(0.8); opacity: 0; } to { transform: scale(1); opacity: 1; } }
 .tag-pill .remove-tag { cursor: pointer; opacity: 0.8; transition: opacity 0.2s; font-size: 10px; display: flex; align-items: center; }
 .tag-pill .remove-tag:hover { opacity: 1; transform: scale(1.2); }
+
+/* ===== Multi-select widget (Categories & Subcategories — Add/Edit News) ===== */
+.msel { position: relative; }
+.msel-box { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 44px; padding: 6px 34px 6px 10px; border: 2px solid var(--border); border-radius: 8px; background: var(--card); cursor: pointer; transition: all .25s; }
+.msel-box:hover { border-color: var(--accent); }
+.msel-box:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-light); outline: none; }
+.msel-caret { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 12px; transition: transform .25s; pointer-events: none; }
+.msel.open .msel-caret { transform: translateY(-50%) rotate(180deg); }
+.msel-ph { color: var(--muted); font-size: 13px; }
+.msel-chip { display: inline-flex; align-items: center; gap: 5px; background: linear-gradient(135deg, var(--accent), var(--accent-dark)); color: #fff; padding: 3px 10px; border-radius: 14px; font-size: 11.5px; font-weight: 600; box-shadow: 0 2px 5px rgba(196,30,58,.25); animation: tagPop 0.25s ease; }
+.msel-chip.primary { box-shadow: 0 0 0 2px var(--gold), 0 2px 5px rgba(196,30,58,.25); }
+.msel-chip .star { color: #FFD700; font-size: 10px; }
+.msel-chip .x { cursor: pointer; opacity: .8; transition: all .2s; font-size: 10px; }
+.msel-chip .x:hover { opacity: 1; transform: scale(1.2); }
+.msel-panel { display: none; position: absolute; z-index: 999; top: calc(100% + 6px); left: 0; right: 0; background: var(--card); border: 2px solid var(--border); border-radius: 10px; box-shadow: 0 12px 30px rgba(0,0,0,.15); max-height: 300px; overflow: hidden; flex-direction: column; }
+.msel.open .msel-panel { display: flex; }
+.msel-search { margin: 10px 10px 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: var(--bg); color: var(--fg); }
+.msel-search:focus { outline: none; border-color: var(--accent); }
+.msel-list { overflow-y: auto; padding: 0 6px 8px; }
+.msel-group { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); padding: 10px 10px 4px; }
+.msel-opt { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 8px; cursor: pointer; font-size: 13px; transition: background .15s; }
+.msel-opt:hover { background: var(--bg); }
+.msel-opt.checked { background: var(--accent-light); }
+.msel-opt input { accent-color: var(--accent); width: 16px; height: 16px; cursor: pointer; flex-shrink: 0; }
+.msel-empty { padding: 14px; color: var(--muted); font-size: 12.5px; }
+.msel-nomatch { padding: 12px; color: var(--muted); font-size: 12.5px; display: none; }
 .tag-input-field { border: none; background: transparent; outline: none; flex: 1; min-width: 120px; font-size: 13.5px; color: var(--fg); padding: 5px 0; font-family: inherit; }
 .tag-input-field::placeholder { color: var(--muted); font-weight: 400; }
 
@@ -2188,7 +2244,7 @@ $__statCards = [
 <div style="display:grid;grid-template-columns:2fr 1fr;gap:22px">
 <div class="panel"><div class="panel-header"><div class="panel-title"><i class="fas fa-clock-rotate-left"></i> Recent News</div><?php if (hasPerm('manage_news')): ?><a href="?page=admin_dashboard&section=manage" class="btn btn-sm btn-outline">View All</a><?php endif; ?></div><div class="panel-body" style="padding:0"><table class="data-table"><thead><tr><th>Title</th><th>Category</th><th>Status</th><th>Date</th></tr></thead><tbody>
 <?php foreach ($recentNews as $rn): ?>
-<tr><td><div class="tbl-title"><?= htmlspecialchars($rn["title"]) ?></div></td><td><?= htmlspecialchars($rn["category_name"] ?? "—") ?><?php if (!empty($rn["subcategory_name"])): ?><span class="sub-badge"><?= htmlspecialchars(mb_substr($rn["subcategory_name"],0,20)) ?></span><?php endif; ?></td><td><span class="status-badge status-<?= $rn["status"] ?>"><i class="fas fa-circle"></i> <?= $rn["status"] === "published" ? "Published" : "Draft" ?></span></td><td style="font-size:11px;color:var(--muted);white-space:nowrap"><?= date("d M Y, h:i A", strtotime($rn["updated_at"] ?? $rn["created_at"])) ?></td></tr>
+<tr><td><div class="tbl-title"><?= htmlspecialchars($rn["title"]) ?></div></td><td><?= htmlspecialchars(!empty($rn["all_categories"]) ? $rn["all_categories"] : ($rn["category_name"] ?? "—")) ?><?php if (!empty($rn["subcategory_name"])): ?><span class="sub-badge"><?= htmlspecialchars(mb_substr($rn["subcategory_name"],0,20)) ?></span><?php endif; ?></td><td><span class="status-badge status-<?= $rn["status"] ?>"><i class="fas fa-circle"></i> <?= $rn["status"] === "published" ? "Published" : "Draft" ?></span></td><td style="font-size:11px;color:var(--muted);white-space:nowrap"><?= date("d M Y, h:i A", strtotime($rn["updated_at"] ?? $rn["created_at"])) ?></td></tr>
 <?php endforeach; ?>
 <?php if (empty($recentNews)): ?><tr><td colspan="4"><div class="empty-state"><i class="fas fa-inbox"></i><p>No recent news found in the last 30 days</p></div></td></tr><?php endif; ?>
 </tbody></table></div></div>
@@ -2455,384 +2511,45 @@ $reqHistory = array_slice(array_values($__histDedup), 0, 10);
 <?php endif; ?>
 <?php endif; ?>
 
-<div class="form-row"><div class="form-group"><label class="form-label">Category</label><select name="category_id" class="form-select" id="catSelect"><option value="">— Select —</option><?php foreach ($categories as $c): ?><option value="<?= $c["id"] ?>" <?= ($fD["category_id"] == $c["id"]) ? 'selected' : '' ?>><?= htmlspecialchars($c["name"]) ?></option><?php endforeach; ?></select></div><div class="form-group"><label class="form-label">Subcategories</label><select name="subcategories[]" class="form-select" id="subCatSelect" multiple style="min-height:42px"><option value="">— Select Category First —</option></select><div class="form-hint">Ctrl+Click to select multiple</div></div></div>
-
-<!-- YouTube Video Embed Input (Outside CKEditor) -->
-<div class="form-group" style="background: var(--bg); padding: 14px; border-radius: 10px; border: 2px dashed var(--border);">
-    <label class="form-label" style="color: var(--accent);"><i class="fab fa-youtube" style="color:#FF0000;"></i> Insert YouTube Video</label>
-    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-        <input type="text" id="ytUrlInput" class="form-input" placeholder="YouTube ভিডিও লিংক এখানে দিন (যেমন: https://youtu.be/...)" style="flex:1; min-width:200px;">
-        <select id="ytSizeSelect" class="form-select" style="flex:0 0 auto; width:auto; padding:8px 10px; font-size:13px; min-width:150px;">
-            <option value="560" selected>সাইজ: মাঝারি (560px)</option>
-            <option value="360">সাইজ: ছোট (360px)</option>
-            <option value="800">সাইজ: বড় (800px)</option>
-            <option value="1000">সাইজ: খুব বড় (1000px)</option>
-            <option value="auto">সাইজ: পূর্ণ প্রস্থ (100%)</option>
-        </select>
-        <button type="button" class="btn btn-primary" id="ytEmbedBtn" onclick="insertYoutubeToEditor()">
-            <i class="fas fa-arrow-down-to-bracket"></i> Embed Video
-        </button>
-    </div>
-    <div class="form-hint" style="margin-top:6px;">টেক্সটের যেকোনো জায়গায় কার্সর রেখে এই বাটনে ক্লিক করুন। উপরের "সাইজ" লিস্ট থেকে ছোট/বড় সাইজ বেছে নিলে ভিডিওটি সেই সাইজে বসে যাবে।</div>
-    <div id="ytSizeTools" style="margin-top:12px; padding-top:10px; border-top:1px dashed var(--border);">
-        <label class="form-label" style="font-size:12px; color: var(--accent);"><i class="fas fa-up-right-and-down-left-from-center"></i> এমবেড করা ভিডিও সিলেক্ট করে ছোট/বড় করুন</label>
-        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-            <select id="ytVideoList" class="form-select" style="flex:1; min-width:180px; max-width:320px; padding:6px 8px; font-size:13px;"><option value="-1">— এডিটরে কোনো ভিডিও নেই —</option></select>
-            <button type="button" class="btn btn-sm btn-outline" data-ytsize="360" title="ভিডিও ছোট করুন (360px)">ছোট (Small)</button>
-            <button type="button" class="btn btn-sm btn-outline" data-ytsize="560" title="মাঝারি সাইজ (560px)">মাঝারি</button>
-            <button type="button" class="btn btn-sm btn-outline" data-ytsize="800" title="ভিডিও বড় করুন (800px)">বড় (Large)</button>
-            <button type="button" class="btn btn-sm btn-outline" data-ytsize="auto" title="পূর্ণ প্রস্থ (100%)">পূর্ণ প্রস্থ (100%)</button>
-            <span style="width:1px; height:24px; background:var(--border);"></span>
-            <button type="button" class="btn btn-sm btn-outline" data-ytsize="-60" title="একটু ছোট করুন (-60px)"><i class="fas fa-magnifying-glass-minus"></i></button>
-            <button type="button" class="btn btn-sm btn-outline" data-ytsize="60" title="একটু বড় করুন (+60px)"><i class="fas fa-magnifying-glass-plus"></i></button>
-            <button type="button" class="btn btn-sm btn-outline" data-ytsize="reset" title="সাইজ রিসেট করুন"><i class="fas fa-xmark"></i> রিসেট</button>
+<?php
+// ★ Multi-select (user request): inject the full subcategory tree once — the widget below needs no AJAX.
+$msSubData = [];
+if (!empty($allSubcategories)) { foreach ($allSubcategories as $msCid => $msSubs) { $msSubData[(string)$msCid] = array_values(array_map(function ($msS) { return ["id" => (int)$msS["id"], "name" => $msS["name"]]; }, $msSubs)); } }
+?>
+<div class="form-row">
+    <div class="form-group">
+        <label class="form-label">Categories <span style="color:var(--accent)">*</span></label>
+        <div class="msel" id="msCatWrap">
+            <div class="msel-box" tabindex="0" role="button" aria-expanded="false">
+                <span class="msel-chips" id="msCatChips"></span>
+                <span class="msel-ph" id="msCatPh">— Select Categories —</span>
+                <i class="fas fa-chevron-down msel-caret"></i>
+            </div>
+            <div class="msel-panel">
+                <input type="text" class="msel-search" id="msCatSearch" placeholder="Search category..." autocomplete="off">
+                <div class="msel-list" id="msCatList"><?php if (empty($categories)): ?><div class="msel-empty">No categories found — add categories first.</div><?php endif; ?><?php foreach ($categories as $c): $mscChecked = in_array((int)$c["id"], array_map('intval', $fD["categories"] ?? [])); ?><label class="msel-opt<?= $mscChecked ? ' checked' : '' ?>"><input type="checkbox" name="categories[]" value="<?= $c["id"] ?>"<?= $mscChecked ? ' checked' : '' ?>><span><?= htmlspecialchars($c["name"]) ?></span></label><?php endforeach; ?></div>
+                <div class="msel-nomatch" id="msCatNoMatch">No match found</div>
+            </div>
         </div>
-        <div id="ytSelInfo" class="form-hint" style="margin-top:6px;">এডিটরের ভিডিওতে ক্লিক করুন, অথবা উপরের লিস্ট থেকে ভিডিও সিলেক্ট করে সাইজ বাটনে ক্লিক করুন।</div>
+        <div class="form-hint">একাধিক ক্যাটাগরি সিলেক্ট করা যায় — ★ দিয়ে চিহ্নিত প্রথমটি প্রধান ক্যাটাগরি হিসেবে সেভ হবে।</div>
+    </div>
+    <div class="form-group">
+        <label class="form-label">Subcategories</label>
+        <div class="msel" id="msSubWrap">
+            <div class="msel-box" tabindex="0" role="button" aria-expanded="false">
+                <span class="msel-chips" id="msSubChips"></span>
+                <span class="msel-ph" id="msSubPh">— Select Categories First —</span>
+                <i class="fas fa-chevron-down msel-caret"></i>
+            </div>
+            <div class="msel-panel">
+                <input type="text" class="msel-search" id="msSubSearch" placeholder="Search subcategory..." autocomplete="off">
+                <div class="msel-list" id="msSubList"></div>
+                <div class="msel-nomatch" id="msSubNoMatch">No match found</div>
+            </div>
+        </div>
+        <div class="form-hint">একাধিক সাব-ক্যাটাগরি সিলেক্ট করা যায় — শুধু সিলেক্ট করা ক্যাটাগরিগুলোর সাব-ক্যাটাগরি দেখাবে।</div>
     </div>
 </div>
-
-<script>
-/* ===== YouTube Video Size Tools: pick an already-embedded video and make it smaller / larger ===== */
-(function () {
-    var tools = document.getElementById('ytSizeTools');
-    if (!tools) return;
-    var listSel = document.getElementById('ytVideoList');
-    var info = document.getElementById('ytSelInfo');
-    var sizeSel = document.getElementById('ytSizeSelect');
-    var cur = null, hl = [], pendingSize = null;
-    var applied = (typeof WeakSet !== 'undefined') ? new WeakSet() : null;
-    var orig = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
-
-    function getRoot() { // works with CKEditor 5 (div editable) and CKEditor 4 (iframe body)
-        var scope = tools.closest('form') || document;
-        var el = scope.querySelector('.ck-editor__editable');
-        if (el) return el;
-        var fr = scope.querySelector('.cke_wysiwyg_frame');
-        if (fr && fr.contentDocument && fr.contentDocument.body) return fr.contentDocument.body;
-        el = document.querySelector('.ck-editor__editable');
-        if (el) return el;
-        fr = document.querySelector('.cke_wysiwyg_frame');
-        if (fr && fr.contentDocument && fr.contentDocument.body) return fr.contentDocument.body;
-        return null;
-    }
-
-    function urlOf(el) {
-        if (el.tagName === 'IFRAME') return el.getAttribute('src') || '';
-        var oe = (el.tagName === 'OEMBED') ? el : el.querySelector('oembed, iframe, [data-url]');
-        return oe ? (oe.getAttribute('url') || oe.getAttribute('src') || oe.getAttribute('data-url') || '') : (el.getAttribute('data-url') || el.getAttribute('url') || '');
-    }
-    function isYt(u) { return /youtu\.?be/i.test(u || ''); }
-
-    function findVideos() {
-        var root = getRoot();
-        if (!root) return [];
-        var els = root.querySelectorAll('iframe, figure.media, oembed, .media-embed');
-        var out = [];
-        for (var i = 0; i < els.length; i++) {
-            var el = els[i], skip = false;
-            if (el.tagName === 'IFRAME' && el.closest) { // avoid double-counting an iframe inside a media figure
-                if (el.closest('figure.media, .media-embed')) skip = true;
-            }
-            if (!skip) out.push(el);
-        }
-        return out;
-    }
-
-    function dispWidth(el) {
-        if (el.tagName === 'IFRAME') {
-            var outer = findOuter(el); // in wrapper mode the wrapper's width is the visible size
-            if (outer) el = outer.el;
-        }
-        if (el.style.width === '100%') return '100% (পূর্ণ প্রস্থ)';
-        var w = parseInt(el.style.width, 10) || parseInt(el.getAttribute('width'), 10);
-        return (w && w > 10) ? (w + 'px') : 'অটো';
-    }
-
-    function clearHl() {
-        for (var i = 0; i < hl.length; i++) { hl[i].style.outline = ''; hl[i].style.outlineOffset = ''; }
-        hl = [];
-    }
-
-    function updateInfo() {
-        if (!info) return;
-        if (cur) info.textContent = 'নির্বাচিত ভিডিও — বর্তমান প্রস্থ: ' + dispWidth(cur) + (isYt(urlOf(cur)) ? ' (YouTube)' : '') + '। সাইজ বাটনে ক্লিক করে ছোট/বড় করুন।';
-        else info.textContent = 'এডিটরের ভিডিওতে ক্লিক করুন, অথবা উপরের লিস্ট থেকে ভিডিও সিলেক্ট করে সাইজ বাটনে ক্লিক করুন।';
-    }
-
-    function refreshList() {
-        if (!listSel) return;
-        var vids = findVideos();
-        if (cur && vids.indexOf(cur) === -1) cur = null;
-        var selIdx = vids.indexOf(cur);
-        listSel.innerHTML = '';
-        var o0 = document.createElement('option');
-        o0.value = '-1';
-        o0.textContent = vids.length ? ('— ভিডিও সিলেক্ট করুন (' + vids.length + ' টি পাওয়া গেছে) —') : '— এডিটরে কোনো ভিডিও নেই —';
-        listSel.appendChild(o0);
-        vids.forEach(function (v, i) {
-            var o = document.createElement('option');
-            o.value = String(i);
-            o.textContent = 'ভিডিও ' + (i + 1) + (isYt(urlOf(v)) ? ' (YouTube)' : '') + ' — প্রস্থ: ' + dispWidth(v);
-            if (i === selIdx) o.selected = true;
-            listSel.appendChild(o);
-        });
-    }
-
-    function select(el, scroll) {
-        clearHl();
-        cur = el || null;
-        if (cur) {
-            stashOrig(cur);
-            sanitizeVideo(cur);
-            cur.style.outline = '3px solid #e11d48';
-            cur.style.outlineOffset = '2px';
-            hl.push(cur);
-            if (scroll && cur.scrollIntoView) { try { cur.scrollIntoView({ block: 'center' }); } catch (e) { cur.scrollIntoView(); } }
-        }
-        updateInfo();
-        refreshList();
-    }
-
-    // ---- layout helpers: resizing must never leave a broken gap between the video and the text below it ----
-
-    function findOuter(el, root) { // wrapper that owns the video's layout box (responsive trick / fixed height)
-        root = root || getRoot();
-        if (el.tagName !== 'IFRAME' || !root) return null;
-        var abs = /position\s*:\s*absolute/.test((el.getAttribute('style') || '').toLowerCase());
-        var p = el.parentElement, depth = 0;
-        while (p && p !== root && depth < 3) {
-            var tag = p.tagName;
-            if (tag !== 'DIV' && tag !== 'P' && tag !== 'SPAN' && tag !== 'FIGURE' && tag !== 'TD' && tag !== 'LI') break;
-            var st = (p.getAttribute('style') || '').toLowerCase();
-            var cls = (' ' + (p.className || '') + ' ').toLowerCase();
-            var hasOwn = st.length > 0 || cls.trim().length > 0;
-            if (abs && !hasOwn) { p = p.parentElement; depth++; continue; } // don't resize a plain paragraph
-            if (abs || /padding-(bottom|top)\s*:\s*[\d.]+%/.test(st) || /aspect-ratio\s*:/.test(st) ||
-                /embed-responsive|video-wrapper|video-container|fluid-width|video-responsive|ratio-box|aspect/.test(cls)) {
-                return { el: p, mode: 'responsive' };
-            }
-            if (/(^|;)\s*height\s*:/.test(st)) return { el: p, mode: 'fixed' };
-            p = p.parentElement; depth++;
-        }
-        return null;
-    }
-
-    function ratioOf(el) { // keep the embed's own shape when its width/height attrs say otherwise (default 16:9)
-        var w = parseInt(el.getAttribute('width'), 10), h = parseInt(el.getAttribute('height'), 10);
-        if (w > 0 && h > 0) { var r = h / w; if (r > 0.3 && r < 1.5) return r; }
-        return 9 / 16;
-    }
-
-    function stashOrig(el) { // remember the original markup so that "রিসেট" can restore it
-        if (!orig || orig.has(el)) return;
-        var o = { w: el.getAttribute('width'), h: el.getAttribute('height'), sw: el.style.width || '', sh: el.style.height || '', ww: null };
-        if (el.tagName === 'IFRAME') {
-            var outer = findOuter(el);
-            if (outer) o.ww = outer.el.getAttribute('style') || '';
-        }
-        orig.set(el, o);
-    }
-
-    function sanitizeVideo(el) { // strip leftovers (incl. from the earlier version) that break the spacing
-        el.style.removeProperty('outline');
-        el.style.removeProperty('outline-offset');
-        if (el.tagName !== 'IFRAME') { // figure.media / oembed (CKEditor 5): the editor draws its own preview
-            // box — forcing aspect-ratio/height on the figure leaves an empty gap under the video
-            el.style.removeProperty('aspect-ratio');
-            el.style.removeProperty('height');
-            return;
-        }
-        var root = getRoot();
-        var outer = root ? findOuter(el, root) : null;
-        if (outer) { // the wrapper owns the layout box — the iframe must fill it, anything else leaves a gap
-            el.style.width = '100%';
-            el.style.height = '100%';
-            el.style.aspectRatio = '';
-        }
-    }
-
-    function applySize(el, size) {
-        stashOrig(el);
-        sanitizeVideo(el);
-        var root = getRoot();
-        var px = (size === 'auto') ? 0 : Math.max(180, Math.min(1400, parseInt(size, 10) || 560));
-        var outer = (root && el.tagName === 'IFRAME') ? findOuter(el, root) : null;
-        if (outer) { // resize the WRAPPER (responsive padding trick / fixed-height box), iframe fills it
-            if (size === 'auto') {
-                outer.el.style.width = '100%';
-            } else {
-                if (outer.mode === 'fixed') {
-                    var r = outer.el.getBoundingClientRect();
-                    if (r.width > 0 && r.height > 0) outer.el.style.height = Math.round(r.height / r.width * px) + 'px';
-                }
-                outer.el.style.width = px + 'px';
-            }
-            el.style.width = '100%';
-            el.style.height = '100%';
-            return;
-        }
-        if (el.tagName === 'IFRAME') { // standalone iframe: width + matching height, block-level so the
-            // text below always stays BELOW the video instead of wrapping up beside it
-            el.style.display = 'block';
-            if (size === 'auto') {
-                el.style.width = '100%';
-                el.style.aspectRatio = '16 / 9';
-                el.style.height = '';
-                el.removeAttribute('width');
-                el.removeAttribute('height');
-            } else {
-                var h = Math.round(px * ratioOf(el));
-                el.style.width = px + 'px';
-                el.style.height = h + 'px';
-                el.style.aspectRatio = '';
-                el.setAttribute('width', px);
-                el.setAttribute('height', h);
-            }
-            el.style.maxWidth = '100%';
-            return;
-        }
-        // figure.media / oembed (CKEditor 5): width only — no height/aspect-ratio, so no dead gap
-        el.style.width = (size === 'auto') ? '100%' : (px + 'px');
-        el.style.removeProperty('aspect-ratio');
-        el.style.removeProperty('height');
-        el.style.maxWidth = '100%';
-    }
-
-    function resetSize(el) {
-        var o = orig ? orig.get(el) : null;
-        var root = getRoot();
-        var outer = (root && el.tagName === 'IFRAME') ? findOuter(el, root) : null;
-        if (o) {
-            if (o.w === null) el.removeAttribute('width'); else el.setAttribute('width', o.w);
-            if (o.h === null) el.removeAttribute('height'); else el.setAttribute('height', o.h);
-            el.style.width = o.sw;
-            el.style.height = o.sh;
-            el.style.removeProperty('aspect-ratio');
-            el.style.removeProperty('max-width');
-            el.style.removeProperty('display');
-            if (outer && o.ww !== null) outer.el.setAttribute('style', o.ww);
-        } else {
-            el.style.removeProperty('width');
-            el.style.removeProperty('height');
-            el.style.removeProperty('aspect-ratio');
-            el.style.removeProperty('max-width');
-            el.style.removeProperty('display');
-            if (outer) outer.el.style.removeProperty('width');
-        }
-        sanitizeVideo(el);
-    }
-
-    function nudge(delta) {
-        var w;
-        if (cur.style.width === '100%') { try { w = Math.round(cur.getBoundingClientRect().width); } catch (e) { w = 560; } }
-        else w = parseInt(cur.style.width, 10) || parseInt(cur.getAttribute('width'), 10) || 560;
-        applySize(cur, w + delta);
-    }
-
-    function maybeApplyPending() { // auto-size the video that was just inserted
-        if (!pendingSize) return;
-        var vids = findVideos();
-        for (var i = vids.length - 1; i >= 0; i--) {
-            if (!applied || !applied.has(vids[i])) {
-                applySize(vids[i], pendingSize);
-                if (applied) applied.add(vids[i]);
-                select(vids[i], true);
-                pendingSize = null;
-                return;
-            }
-        }
-    }
-
-    function flashInfo(msg) {
-        if (!info) return;
-        info.textContent = msg;
-        info.style.color = '#e11d48';
-        setTimeout(function () { info.style.color = ''; updateInfo(); }, 2500);
-    }
-
-    // dropdown: select a video listed from the editor content
-    if (listSel) listSel.addEventListener('change', function () {
-        var i = parseInt(this.value, 10);
-        var vids = findVideos();
-        if (i >= 0 && i < vids.length) select(vids[i], true);
-        else select(null, false);
-    });
-
-    // size buttons
-    tools.addEventListener('click', function (e) {
-        var b = e.target && e.target.closest ? e.target.closest('[data-ytsize]') : null;
-        if (!b) return;
-        if (!cur) {
-            var vids = findVideos();
-            if (vids.length) select(vids[vids.length - 1], true);
-            else { flashInfo('প্রথমে ভিডিও সিলেক্ট করুন — এডিটরে ভিডিওতে ক্লিক করুন বা লিস্ট থেকে বেছে নিন।'); return; }
-        }
-        var s = b.getAttribute('data-ytsize');
-        if (s === 'reset') resetSize(cur);
-        else if (s === 'auto') applySize(cur, 'auto');
-        else if (s === '-60' || s === '60') nudge(parseInt(s, 10));
-        else applySize(cur, parseInt(s, 10));
-        updateInfo();
-        refreshList();
-    });
-
-    // clicking / double-clicking a video inside the editor selects it
-    function boot() {
-        var root = getRoot();
-        if (!root) return false;
-        if (!root.__ytTools) {
-            root.__ytTools = true;
-            try {
-                ['click', 'dblclick'].forEach(function (ev) {
-                    root.addEventListener(ev, function (e) {
-                        var t = e.target && e.target.closest ? e.target.closest('iframe, figure.media, oembed, .media-embed') : null;
-                        if (t) select(t, false);
-                    }, false);
-                });
-                if (typeof MutationObserver !== 'undefined') {
-                    new MutationObserver(function () { maybeApplyPending(); refreshList(); }).observe(root, { childList: true, subtree: true });
-                }
-            } catch (err) {}
-            findVideos().forEach(sanitizeVideo); // self-heal old markup that leaves a wrong gap under videos
-            refreshList();
-            updateInfo();
-        }
-        return true;
-    }
-    var tries = 0;
-    var bootIv = setInterval(function () {
-        tries++;
-        if (boot()) clearInterval(bootIv);
-        else if (tries > 40) { clearInterval(bootIv); if (info) info.textContent = 'সতর্কতা: CKEditor এখনো লোড হয়নি — এডিটর লোড হলে এই টুলগুলো কাজ করা শুরু করবে।'; }
-    }, 500);
-
-    // "Embed Video" clicked: mark existing videos as done, then auto-apply the chosen size to the new one
-    var embedBtn = document.getElementById('ytEmbedBtn');
-    if (embedBtn) embedBtn.addEventListener('click', function () {
-        if (applied) findVideos().forEach(function (v) { applied.add(v); });
-        pendingSize = sizeSel ? sizeSel.value : null;
-        var n = 0;
-        var iv = setInterval(function () {
-            n++;
-            maybeApplyPending();
-            refreshList();
-            if (pendingSize === null || n > 24) { clearInterval(iv); pendingSize = null; }
-        }, 150);
-    });
-
-    // before save: strip the red selection outline so it never gets saved into the article HTML
-    var form = tools.closest('form');
-    if (form) form.addEventListener('submit', function () {
-        clearHl();
-        var root = getRoot();
-        if (root) {
-            root.querySelectorAll('iframe, figure, oembed, div, p').forEach(function (el) {
-                if (el.style && el.style.outline) { el.style.outline = ''; el.style.outlineOffset = ''; }
-            });
-        }
-    }, true);
-})();
-</script>
 
 <!-- Facebook/Twitter/Instagram Video Link / Embed Code Input (Outside CKEditor) -->
 <div class="form-group" style="background: var(--bg); padding: 14px; border-radius: 10px; border: 2px dashed var(--border);">
@@ -3046,26 +2763,145 @@ $reqHistory = array_slice(array_values($__histDedup), 0, 10);
 </script>
 </div><div class="form-actions-bar"><?php if (hasPerm('manage_news')): ?><a href="?page=admin_dashboard&section=manage" class="btn btn-outline"><i class="fas fa-times"></i> Cancel</a><?php endif; ?><button type="submit" class="btn btn-primary"><i class="fas fa-save"></i> <?= $section === 'edit' ? 'Update' : 'Save' ?></button></div></div></form>
 <script>
-var cs = document.getElementById('catSelect'), ss = document.getElementById('subCatSelect'), sel = <?= json_encode(array_map('intval', $fD["subcategories"] ?? [])) ?>;
-if (cs && ss) {
-    cs.onchange = function() {
-        var v = this.value;
-        ss.innerHTML = '<option>Loading...</option>';
-        if (!v) { ss.innerHTML = '<option>— Select Category —</option>'; return; }
-        fetch('?page=admin_dashboard&section=api_subcategories&category_id=' + v).then(function(r) { return r.json(); }).then(function(d) {
-            ss.innerHTML = '';
-            if (!d.length) { ss.innerHTML = '<option>No Subcategories</option>'; return; }
-            d.forEach(function(s) { 
-                var o = document.createElement('option'); 
-                o.value = s.id; 
-                o.textContent = s.name; 
-                if (sel.indexOf(parseInt(s.id)) !== -1) o.selected = true; 
-                ss.appendChild(o); 
+(function () {
+    var catWrap = document.getElementById('msCatWrap'), subWrap = document.getElementById('msSubWrap');
+    if (!catWrap || !subWrap) return;
+    var catList = document.getElementById('msCatList');
+    var subList = document.getElementById('msSubList');
+    var catChips = document.getElementById('msCatChips'), catPh = document.getElementById('msCatPh');
+    var subChips = document.getElementById('msSubChips'), subPh = document.getElementById('msSubPh');
+    var catNoMatch = document.getElementById('msCatNoMatch'), subNoMatch = document.getElementById('msSubNoMatch');
+    var subTree = <?= json_encode($msSubData) ?>;
+    var selSubs = <?= json_encode(array_map('intval', $fD["subcategories"] ?? [])) ?>;
+    var subState = {}; // subId -> checked; survives category toggling
+    selSubs.forEach(function (id) { subState[id] = true; });
+
+    function esc(s) { var d = document.createElement('div'); d.textContent = (s == null) ? '' : String(s); return d.innerHTML; }
+    function labelOf(b) { var n = b.parentElement ? b.parentElement.querySelector('span') : null; return n ? n.textContent : b.value; }
+    function setOpen(wrap, open) {
+        wrap.classList.toggle('open', open);
+        var b = wrap.querySelector('.msel-box');
+        if (b) b.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+
+    // open / close
+    [catWrap, subWrap].forEach(function (w) {
+        var box = w.querySelector('.msel-box');
+        box.addEventListener('click', function (e) {
+            if (e.target.closest('.msel-chip')) return;
+            setOpen(w, !w.classList.contains('open'));
+        });
+        box.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpen(w, !w.classList.contains('open')); }
+        });
+    });
+    document.addEventListener('click', function (e) {
+        if (!e.target.closest('.msel')) { setOpen(catWrap, false); setOpen(subWrap, false); }
+    });
+    document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') { setOpen(catWrap, false); setOpen(subWrap, false); }
+    });
+
+    // ----- categories: checked boxes in DOM order == POST order (first = primary) -----
+    function catBoxes() {
+        var out = [], bxs = catList.querySelectorAll('input[name="categories[]"]');
+        for (var i = 0; i < bxs.length; i++) if (bxs[i].checked) out.push(bxs[i]);
+        return out;
+    }
+    function renderCatChips() {
+        catChips.innerHTML = '';
+        var boxes = catBoxes();
+        boxes.forEach(function (b, i) {
+            var chip = document.createElement('span');
+            chip.className = 'msel-chip' + (i === 0 ? ' primary' : '');
+            chip.innerHTML = (i === 0 ? '<i class="fas fa-star star" title="\u09aa\u09cd\u09b0\u09a7\u09be\u09a8 \u0995\u09cd\u09af\u09be\u099f\u09be\u0997\u09b0\u09bf"></i>' : '') + esc(labelOf(b)) + '<i class="fas fa-xmark x" title="Remove"></i>';
+            chip.querySelector('.x').addEventListener('click', function () {
+                b.checked = false;
+                if (b.parentElement) b.parentElement.classList.remove('checked');
+                renderCatChips(); rebuildSubs();
             });
-        }).catch(function() { ss.innerHTML = '<option>Load Failed</option>'; });
-    };
-    if (cs.value) cs.dispatchEvent(new Event('change'));
-}
+            catChips.appendChild(chip);
+        });
+        catPh.style.display = boxes.length ? 'none' : '';
+        subPh.textContent = boxes.length ? '\u2014 Select Subcategories \u2014' : '\u2014 Select Categories First \u2014';
+    }
+    catList.addEventListener('change', function (e) {
+        var b = e.target;
+        if (!b || b.name !== 'categories[]') return;
+        if (b.parentElement) b.parentElement.classList.toggle('checked', b.checked);
+        renderCatChips(); rebuildSubs();
+    });
+
+    // ----- subcategories: grouped under each selected category (DOM order == POST order) -----
+    function rebuildSubs() {
+        var html = '';
+        catBoxes().forEach(function (b) {
+            var subs = subTree[String(b.value)] || [];
+            if (!subs.length) return;
+            html += '<div class="msel-group">' + esc(labelOf(b)) + '</div>';
+            subs.forEach(function (s) {
+                var on = !!subState[s.id];
+                html += '<label class="msel-opt' + (on ? ' checked' : '') + '"><input type="checkbox" name="subcategories[]" value="' + s.id + '"' + (on ? ' checked' : '') + '><span>' + esc(s.name) + '</span></label>';
+            });
+        });
+        subList.innerHTML = html || '<div class="msel-empty">' + (catBoxes().length ? '\u09a8\u09bf\u09b0\u09cd\u09ac\u09be\u099a\u09bf\u09a4 \u0995\u09cd\u09af\u09be\u099f\u09be\u0997\u09b0\u09bf\u0997\u09c1\u09b2\u09cb\u09a4\u09c7 \u0995\u09cb\u09a8\u09cb \u09b8\u09be\u09ac-\u0995\u09cd\u09af\u09be\u099f\u09be\u0997\u09b0\u09bf \u09a8\u09c7\u0987' : '\u2014 \u0995\u09cd\u09af\u09be\u099f\u09be\u0997\u09b0\u09bf \u0986\u0997\u09c7 \u09b8\u09bf\u09b2\u09c7\u0995\u09cd\u099f \u0995\u09b0\u09c1\u09a8 \u2014') + '</div>';
+        renderSubChips();
+    }
+    function renderSubChips() {
+        subChips.innerHTML = '';
+        var boxes = subList.querySelectorAll('input[name="subcategories[]"]:checked');
+        for (var i = 0; i < boxes.length; i++) {
+            (function (b) {
+                var chip = document.createElement('span');
+                chip.className = 'msel-chip';
+                chip.innerHTML = esc(labelOf(b)) + '<i class="fas fa-xmark x" title="Remove"></i>';
+                chip.querySelector('.x').addEventListener('click', function () {
+                    b.checked = false; subState[b.value] = false;
+                    if (b.parentElement) b.parentElement.classList.remove('checked');
+                    renderSubChips();
+                });
+                subChips.appendChild(chip);
+            })(boxes[i]);
+        }
+        subPh.style.display = boxes.length ? 'none' : '';
+    }
+    subList.addEventListener('change', function (e) {
+        var b = e.target;
+        if (!b || b.name !== 'subcategories[]') return;
+        subState[b.value] = b.checked;
+        if (b.parentElement) b.parentElement.classList.toggle('checked', b.checked);
+        renderSubChips();
+    });
+
+    // ----- search filter (options + their group headers) -----
+    function filterList(list, q, noMatchEl) {
+        var els = list.children, any = false;
+        for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            if (el.classList.contains('msel-opt')) {
+                var vis = !q || el.textContent.toLowerCase().indexOf(q) !== -1;
+                el.style.display = vis ? '' : 'none';
+                if (vis) any = true;
+            }
+        }
+        var groups = list.querySelectorAll('.msel-group');
+        for (var g = 0; g < groups.length; g++) {
+            var vis2 = false, n = groups[g].nextElementSibling;
+            while (n && !n.classList.contains('msel-group')) {
+                if (n.classList.contains('msel-opt') && n.style.display !== 'none') { vis2 = true; break; }
+                n = n.nextElementSibling;
+            }
+            groups[g].style.display = vis2 ? '' : 'none';
+        }
+        if (noMatchEl) noMatchEl.style.display = (!q || any) ? 'none' : '';
+    }
+    var catSearch = document.getElementById('msCatSearch'), subSearch = document.getElementById('msSubSearch');
+    if (catSearch) catSearch.addEventListener('input', function () { filterList(catList, this.value.toLowerCase().trim(), catNoMatch); });
+    if (subSearch) subSearch.addEventListener('input', function () { filterList(subList, this.value.toLowerCase().trim(), subNoMatch); });
+
+    renderCatChips();
+    rebuildSubs();
+})();
 var fi = document.getElementById('news_image'), pr = document.getElementById('newsImgPreview'), ar = document.getElementById('newsImgArea');
 if (fi) fi.onchange = function() { if (this.files && this.files[0]) { var r = new FileReader(); r.onload = function(e) { if (pr) { pr.src = e.target.result; pr.style.display = 'block'; } if (ar) ar.classList.add('has-image'); }; r.readAsDataURL(this.files[0]); } };
 
@@ -3130,7 +2966,7 @@ if (tagPillsContainer) {
 <form method="GET" style="display:flex;gap:6px"><input type="hidden" name="page" value="admin_dashboard"><input type="hidden" name="section" value="manage"><input type="hidden" name="filter" value="<?= $manageFilter ?>"><input type="text" name="sq" class="form-input" style="width:200px;padding:6px 10px;font-size:12px" placeholder="Search..." value="<?= htmlspecialchars($manageSearch) ?>"><button type="submit" class="btn btn-sm btn-outline"><i class="fas fa-search"></i></button></form>
 </div><div class="panel-body" style="padding:0"><table class="data-table"><thead><tr><th>ID</th><th>Title</th><th>Category</th><th>Status</th><th>Publish Date & Time</th><th>Last Updated</th><th>Action</th></tr></thead><tbody>
 <?php foreach ($manageNews as $mn): ?>
-<tr><td style="color:var(--muted);font-size:11px"><?= $mn["id"] ?></td><td><div style="display:flex;align-items:center;gap:8px"><?php if (!empty($mn["image"])): ?><img src="<?= htmlspecialchars($mn["image"]) ?>" class="img-thumb" alt=""><?php endif; ?><div class="tbl-title"><?= htmlspecialchars($mn["title"]) ?></div></div></td><td style="font-size:12px"><?= htmlspecialchars($mn["category_name"] ?? "—") ?></td><td><span class="status-badge status-<?= $mn["status"] ?>"><i class="fas fa-circle"></i> <?= $mn["status"] === "published" ? "Published" : "Draft" ?></span></td><td style="font-size:11px;color:var(--muted);white-space:nowrap"><?= !empty($mn["created_at"]) ? date("d M Y, h:i A", strtotime($mn["created_at"])) : '—' ?></td><td style="font-size:11px;white-space:nowrap">
+<tr><td style="color:var(--muted);font-size:11px"><?= $mn["id"] ?></td><td><div style="display:flex;align-items:center;gap:8px"><?php if (!empty($mn["image"])): ?><img src="<?= htmlspecialchars($mn["image"]) ?>" class="img-thumb" alt=""><?php endif; ?><div class="tbl-title"><?= htmlspecialchars($mn["title"]) ?></div></div></td><td style="font-size:12px"><?= htmlspecialchars(!empty($mn["all_categories"]) ? $mn["all_categories"] : ($mn["category_name"] ?? "—")) ?></td><td><span class="status-badge status-<?= $mn["status"] ?>"><i class="fas fa-circle"></i> <?= $mn["status"] === "published" ? "Published" : "Draft" ?></span></td><td style="font-size:11px;color:var(--muted);white-space:nowrap"><?= !empty($mn["created_at"]) ? date("d M Y, h:i A", strtotime($mn["created_at"])) : '—' ?></td><td style="font-size:11px;white-space:nowrap">
 <span id="dwrap-<?= $mn["id"] ?>" style="display:inline-flex;align-items:center;gap:4px"><span id="du-<?= $mn["id"] ?>" style="color:<?= !empty($mn["updated_at_manual"]) ? '#d97706' : 'var(--blue)' ?>"<?= !empty($mn["updated_at_manual"]) ? ' title="Set manually — automatic saves will not change it"' : '' ?>><?= !empty($mn["updated_at"]) ? date("d M Y, h:i A", strtotime($mn["updated_at"])) : '—' ?></span><a href="javascript:void(0)" id="dbtn-<?= $mn["id"] ?>" onclick="toggleDateEdit(<?= $mn["id"] ?>)" class="tbl-btn" title="<?= $currentUserPerms === null ? 'Change Last Updated date' : 'Request Last Updated date change (needs Super Admin approval)' ?>" style="color:var(--blue)"><i class="fas fa-calendar-day"></i></a></span>
 <form method="POST" id="dform-<?= $mn["id"] ?>" style="display:none;gap:4px;align-items:center" action="?page=admin_dashboard&section=manage&filter=<?= htmlspecialchars($manageFilter) ?>&p=<?= $currentPage ?>&sq=<?= urlencode($manageSearch) ?>">
 <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>">

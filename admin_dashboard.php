@@ -459,7 +459,7 @@ try {
 try { $pdo->exec("ALTER TABLE news ADD COLUMN updated_at_manual TINYINT(1) NOT NULL DEFAULT 0"); } catch (PDOException $e) {}
 
  $section = $_GET["section"] ?? "dashboard";
- $validSections = ["dashboard", "add", "edit", "manage", "articles", "epaper", "categories", "social", "contact", "watermark", "ads", "password", "api_subcategories", "nse_market", "api_nse_data", "api_ad_click", "videos", "home_panels", "breaking_speed", "users", "date_requests", "Visitor_Monitor", "visitor_stats", "password_requests"];
+ $validSections = ["dashboard", "add", "edit", "manage", "articles", "epaper", "categories", "social", "contact", "watermark", "ads", "password", "api_subcategories", "nse_market", "api_nse_data", "api_ad_click", "api_fetch_news", "api_fetch_news_image", "videos", "home_panels", "breaking_speed", "users", "date_requests", "Visitor_Monitor", "visitor_stats", "password_requests"];
 if (!in_array($section, $validSections)) $section = "dashboard";
 
 // Handle Date Change Request Approval/Rejection
@@ -539,6 +539,555 @@ if ($section === "api_ad_click") {
     if ($aid > 0) { try { $pdo->prepare("UPDATE advertisements SET clicks = clicks + 1 WHERE id = ? AND is_active = 1")->execute([$aid]); $r = $pdo->prepare("SELECT link_url FROM advertisements WHERE id = ? AND is_active = 1"); $r->execute([$aid]); $d = $r->fetch(); echo json_encode(["success" => true, "url" => $d["link_url"] ?? ""]); } catch (Exception $e) { echo json_encode(["success" => false]); } } else { echo json_encode(["success" => false]); }
     exit;
 }
+// ========================================== ★ v1: News Link Auto Import — সার্ভার endpoint ==========================================
+// Add/Edit News ফর্মের "News Link Auto Import" প্যানেল এই endpoint-কে ডাকে:
+//   ?page=admin_dashboard&section=api_fetch_news&url=<নিউজের লিংক>
+// দেওয়া লিংক থেকে নিউজের পুরো লেখা + টাইটেল + ছবি + Author + Tags তুলে দেয়।
+// এক্সট্রাকশন কৌশল (উপর থেকে নিচে চেষ্টা হয়, আগে যেটা মিলবে সেটাই জেতে):
+//   ১) JSON-LD (schema.org NewsArticle) এর articleBody — বড় নিউজ সাইটে থাকে, সবচেয়ে পরিষ্কার ফুল টেক্সট
+//   ২) og:title / og:image / og:description / news_keywords / article:tag মেটা
+//   ৩) DOM ফলব্যাক — itemprop=articleBody → <article> → কমন ক্লাস (jw_detail, news-content, ইত্যাদি) → পুরো body
+// রিটার্ন করা কনটেন্ট whitelist-sanitized: শুধু p/h2-h4/ul-ol-li/strong/em/u/a/img/blockquote/br থাকে,
+// script/style/iframe/onclick-জাতীয় সব বিপজ্জনক জিনিস বাদ। লোকাল/প্রাইভেট ঠিকানা ব্লক করা থাকে (SSRF-রক্ষা)।
+if ($section === "api_fetch_news") {
+    header('Content-Type: application/json; charset=utf-8'); @session_write_close();
+    @set_time_limit(60);
+    $afiUrl = trim((string)($_GET['url'] ?? ''));
+    $afiOut = ['title' => '', 'content' => '', 'description' => '', 'image' => '', 'author' => '', 'tags' => [], 'source' => '', 'error' => ''];
+    $afiFail = function ($m) use (&$afiOut) { $afiOut['error'] = $m; echo json_encode($afiOut, JSON_UNESCAPED_UNICODE); exit; };
+
+    // ---------- সহায়ক ফাংশন ----------
+    if (!function_exists('afiAbsUrl')) {
+        // আপেক্ষিক URL → পূর্ণ URL (og:image প্রায়ই //site.com/x.jpg বা /x.jpg আকারে থাকে)
+        function afiAbsUrl($u, $base) {
+            $u = trim((string)$u);
+            if ($u === '' || preg_match('~^(data|javascript|vbscript)\s*:~i', $u)) return '';
+            if (preg_match('~^https?://~i', $u)) return $u;
+            $p = parse_url($base);
+            if (empty($p['host'])) return '';
+            $sch = !empty($p['scheme']) ? $p['scheme'] : 'https';
+            $host = $p['host'] . (isset($p['port']) ? ':' . $p['port'] : '');
+            if (strpos($u, '//') === 0) return $sch . ':' . $u;
+            if (isset($u[0]) && $u[0] === '/') return $sch . '://' . $host . $u;
+            $path = !empty($p['path']) ? preg_replace('~/[^/]*$~', '/', $p['path']) : '/';
+            return $sch . '://' . $host . $path . $u;
+        }
+    }
+    if (!function_exists('afiMetaVal')) {
+        // মেটা ট্যাগের কনটেন্ট আনা (og:title, description, news_keywords...)
+        function afiMetaVal($xp, $keys) {
+            foreach ((array)$keys as $k) {
+                foreach (['property', 'name', 'itemprop'] as $attr) {
+                    $nl = $xp->query('//meta[@' . $attr . '="' . $k . '"]/@content');
+                    if ($nl && $nl->length) { $v = trim((string)$nl->item(0)->nodeValue); if ($v !== '') return $v; }
+                }
+            }
+            return '';
+        }
+    }
+    if (!function_exists('afiIsJunk')) {
+        // বিজ্ঞাপন/শেয়ার-বাটন/আরও-পড়ুন জাতীয় জাঙ্ক লাইন চেনা
+        function afiIsJunk($t, $minLen = 25) {
+            $t = trim((string)$t);
+            if ($t === '') return true;
+            if (mb_strlen($t) < $minLen) return true;
+            $kw = ['আরও পড়ুন','আরো পড়ুন','এছাড়াও পড়ুন','এছাড়া পড়ুন','আরও খবর','আরো খবর','আরও জানতে','আরো জানতে','সম্পর্কিত খবর','গুরুত্বপূর্ণ খবর','গুরুত্বপূর্ণ সংবাদ','বিজ্ঞাপন','শেয়ার করুন','শেয়ার:','সাবস্ক্রাইব','সাবস্ক্রিপশন','মন্তব্য করুন','সর্বস্বত্ব','সর্বস্ব সংরক্ষিত','সকল অধিকার','ছবি:','ভিডিও:','ট্যাগ:','সূত্র:','also read','related articles','related:','advertisement','sponsored content','promoted','follow us on','copyright ©','all rights reserved','photo:','video:','tag:','tags:','source:','published by','last updated','subscribe','read more'];
+            foreach ($kw as $k) { if (mb_stripos($t, $k) === 0) return true; }
+            return false;
+        }
+    }
+    if (!function_exists('afiInline')) {
+        // একটা নোডের ভেতরের inline ফরম্যাটিং (b/strong/i/em/u/a/br) রেখে বাকি সব unwrap — HTML-escaped
+        function afiInline($node) {
+            $h = '';
+            foreach ($node->childNodes as $c) {
+                if ($c->nodeType === XML_TEXT_NODE) { $h .= htmlspecialchars($c->wholeText, ENT_QUOTES, 'UTF-8'); }
+                elseif ($c->nodeType === XML_ELEMENT_NODE) {
+                    $tag = strtolower($c->tagName);
+                    if ($tag === 'script' || $tag === 'style' || $tag === 'noscript' || $tag === 'iframe') continue;
+                    if ($tag === 'br') { $h .= '<br>'; }
+                    elseif ($tag === 'b' || $tag === 'strong') { $h .= '<strong>' . afiInline($c) . '</strong>'; }
+                    elseif ($tag === 'i' || $tag === 'em') { $h .= '<em>' . afiInline($c) . '</em>'; }
+                    elseif ($tag === 'u') { $h .= '<u>' . afiInline($c) . '</u>'; }
+                    elseif ($tag === 'a') {
+                        $href = trim($c->getAttribute('href'));
+                        if (preg_match('~^https?://~i', $href) || preg_match('~^(mailto:|tel:)~i', $href)) {
+                            $h .= '<a href="' . htmlspecialchars($href, ENT_QUOTES, 'UTF-8') . '" target="_blank" rel="nofollow noopener">' . afiInline($c) . '</a>';
+                        } else { $h .= afiInline($c); }
+                    }
+                    else { $h .= afiInline($c); }
+                }
+            }
+            return $h;
+        }
+    }
+    if (!function_exists('afiLdImg')) {
+        // JSON-LD image একসাথে string / array / {url:...} — যে আকারেই থাকুক প্রথম URL বের করা
+        function afiLdImg($img) {
+            if (is_string($img)) return trim($img);
+            if (is_array($img)) {
+                foreach (['url', 'contentUrl'] as $k) { if (!empty($img[$k]) && is_string($img[$k])) return trim($img[$k]); }
+                foreach ($img as $v) { $u = afiLdImg($v); if ($u !== '') return $u; }
+            }
+            return '';
+        }
+    }
+    if (!function_exists('afiLdFind')) {
+        // JSON-LD গাছের ভেতরে articleBody-ওয়ালা নোড খোঁজা (@graph, [ { }, { } ] সব সামলায়)
+        function afiLdFind($v, &$found) {
+            if ($found !== null || !is_array($v)) return;
+            if (isset($v['articleBody']) && is_string($v['articleBody']) && mb_strlen(trim($v['articleBody'])) > 60) { $found = $v; return; }
+            foreach ($v as $x) { if (is_array($x)) afiLdFind($x, $found); if ($found !== null) return; }
+        }
+    }
+    if (!function_exists('afiExtractBlock')) {
+        // DOM ফলব্যাক: নির্বাচিত root-এর ভেতর থেকে শুধু লেখা-নোড (p/h2-h4/ul-ol-li/blockquote/figcaption/img) তোলা
+        // $minP = <p>-এর সর্বনিম্ন দৈর্ঘ্য (JSON-LD পাথে 1, DOM ফলব্যাকে 25 — সাইডবারের আবর্জনা আটকায়)
+        function afiExtractBlock($node, $base, &$out, &$chars, $minP = 25) {
+            foreach ($node->childNodes as $c) {
+                if ($chars >= 60000) return;
+                if ($c->nodeType !== XML_ELEMENT_NODE) continue;
+                $tag = strtolower($c->tagName);
+                if (in_array($tag, ['script', 'style', 'noscript', 'iframe', 'form', 'nav', 'aside', 'button', 'svg', 'video', 'audio', 'canvas'])) continue;
+
+                // ★ জাঙ্ক-কন্টেইনার — পেওয়াল/সাবস্ক্রিপশন উইজেট, "আরও পড়ুন" তালিকা, শেয়ার/অ্যাড বক্স:
+                //   লেখার ভেতরে ঢুকে থাকলেও (Anandabazar-এ paywall + inlinestorylisting <article>-এর
+                //   ভেতরেই থাকে) ক্লাস/আইডি দেখে পুরো কন্টেইনারটা বাদ — ভেতরে ডোবার দরকারই নেই।
+                $afiJunkCls = strtolower($c->getAttribute('class') . ' ' . $c->getAttribute('id'));
+                if (trim($afiJunkCls) !== '' && preg_match('~(paywall|subscri|news-?letter|promo|related|read-?more|inlinestory|trending|sidebar|advert|ad-?box|banner|social-?icon|share-?(box|icon|btn)|follow-?us|epaper|premium-?box|google-?preferred)~', $afiJunkCls)) continue;
+
+                if ($tag === 'img') {
+                    $src = afiAbsUrl($c->getAttribute('src') ?: $c->getAttribute('data-src') ?: $c->getAttribute('data-original'), $base);
+                    if ($src !== '') { $alt = trim($c->getAttribute('alt')); $out .= '<p><img src="' . htmlspecialchars($src, ENT_QUOTES, 'UTF-8') . '"' . ($alt !== '' ? ' alt="' . htmlspecialchars($alt, ENT_QUOTES, 'UTF-8') . '"' : '') . '></p>'; $chars += 200; }
+                    continue;
+                }
+                if ($tag === 'figure' || $tag === 'picture' || $tag === 'center' || $tag === 'span') { afiExtractBlock($c, $base, $out, $chars, $minP); continue; }
+                if ($tag === 'figcaption') {
+                    $t = trim($c->textContent);
+                    if (mb_strlen($t) >= 4 && !afiIsJunk($t, 4)) { $out .= '<p><em>' . trim(afiInline($c)) . '</em></p>'; $chars += mb_strlen($t); }
+                    continue;
+                }
+                if ($tag === 'ul' || $tag === 'ol') {
+                    $lis = '';
+                    foreach ($c->getElementsByTagName('li') as $li) {
+                        $t = trim($li->textContent);
+                        if ($t === '' || afiIsJunk($t, 4)) continue;
+                        $lis .= '<li>' . trim(afiInline($li)) . '</li>';
+                    }
+                    if ($lis !== '') { $out .= ($tag === 'ol' ? '<ol>' : '<ul>') . $lis . ($tag === 'ol' ? '</ol>' : '</ul>'); $chars += 40; }
+                    continue;
+                }
+                if ($tag === 'p' || $tag === 'h2' || $tag === 'h3' || $tag === 'h4' || $tag === 'blockquote' || $tag === 'li') {
+                    // প্যারার ভেতরের প্রথম ছবি (lazy-load data-src সহ)
+                    $imgHtml = '';
+                    foreach ($c->getElementsByTagName('img') as $im) {
+                        $src = afiAbsUrl($im->getAttribute('src') ?: $im->getAttribute('data-src') ?: $im->getAttribute('data-original'), $base);
+                        if ($src !== '') { $alt = trim($im->getAttribute('alt')); $imgHtml = '<p><img src="' . htmlspecialchars($src, ENT_QUOTES, 'UTF-8') . '"' . ($alt !== '' ? ' alt="' . htmlspecialchars($alt, ENT_QUOTES, 'UTF-8') . '"' : '') . '></p>'; break; }
+                    }
+                    $plain = trim($c->textContent);
+                    $minLen = ($tag === 'p') ? $minP : 2;
+                    if (!afiIsJunk($plain, $minLen)) {
+                        $inline = trim(afiInline($c));
+                        if ($inline !== '') {
+                            if ($tag === 'blockquote') { $out .= '<blockquote><p>' . $inline . '</p></blockquote>'; }
+                            elseif ($tag === 'li') { $out .= '<p>' . $inline . '</p>'; }
+                            else { $out .= $imgHtml . '<' . $tag . '>' . $inline . '</' . $tag . '>'; }
+                            $chars += mb_strlen($inline) + 12;
+                            $inline = null;
+                        }
+                    }
+                    if ($imgHtml !== '' && trim($plain) === '') { $out .= $imgHtml; $chars += 200; }
+                    continue;
+                }
+                afiExtractBlock($c, $base, $out, $chars, $minP); // div/section ইত্যাদি — ভেতরে ডুবে দেখা
+            }
+        }
+    }
+
+    // ---------- ১) লিংক যাচাই ----------
+    if (!preg_match('~^https?://[^\s]+$~i', $afiUrl)) $afiFail('বৈধ http/https লিংক দিন। / Please provide a valid http(s) link.');
+    $afiHost = strtolower((string)parse_url($afiUrl, PHP_URL_HOST));
+    $afiIp = filter_var($afiHost, FILTER_VALIDATE_IP) ? $afiHost : @gethostbyname($afiHost);
+    if ($afiHost === '' || $afiHost === 'localhost' || preg_match('~\.(local|internal|test|localhost)$~i', $afiHost)
+        || (filter_var($afiIp, FILTER_VALIDATE_IP) && !filter_var($afiIp, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE))) {
+        $afiFail('এই লিংক আনা যাচ্ছে না। / That link is not allowed.');
+    }
+
+    // ---------- ২) পেজ ডাউনলোড ----------
+    $afiCh = curl_init($afiUrl);
+    curl_setopt_array($afiCh, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS => 4,
+        CURLOPT_TIMEOUT => 25,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        CURLOPT_ENCODING => '',
+        CURLOPT_SSL_VERIFYPEER => false,
+        CURLOPT_SSL_VERIFYHOST => 0,
+        // ★ ব্রাউজার-সম্পূর্ণ হেডার-সেট: অনেক সাইট (Anandabazar-এর মতো Akamai-সুরক্ষিত) শুধু UA দেখে না —
+        //   Sec-Fetch-* + Upgrade-Insecure-Requests না থাকলে বট ভেবে 403 Access Denied দেয়।
+        //   Chrome যা যায়, তাই যায়।
+        CURLOPT_HTTPHEADER => [
+            'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+            'Accept-Language: bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7',
+            'Sec-Fetch-Dest: document',
+            'Sec-Fetch-Mode: navigate',
+            'Sec-Fetch-Site: none',
+            'Sec-Fetch-User: ?1',
+            'Upgrade-Insecure-Requests: 1',
+        ],
+    ]);
+    $afiHtml = curl_exec($afiCh);
+    $afiCode = (int)curl_getinfo($afiCh, CURLINFO_HTTP_CODE);
+    $afiEff = (string)curl_getinfo($afiCh, CURLINFO_EFFECTIVE_URL);
+    $afiCType = (string)curl_getinfo($afiCh, CURLINFO_CONTENT_TYPE);
+    // ★ curl_close() ইচ্ছা করে ব্যবহার করা হয়নি: PHP 8.5+ এ সেটি Deprecated notice ছাপে — display_errors চালু
+    //   থাকলে (XAMPP-এ ডিফল্ট) notice টা JSON-এর ভেতরে ঢুকে পুরো response নষ্ট করে দেয়। PHP 8.0 থেকে
+    //   handle script শেষে নিজেই মুক্ত হয়, তাই বাদ দিলেও কোনো লিক হয় না।
+    if ($afiEff === '') $afiEff = $afiUrl;
+    if ($afiHtml === false || trim((string)$afiHtml) === '' || $afiCode >= 400) {
+        // ★ Cloudflare-এর ব্রাউজার-চেক ("Just a moment…") আলাদা করে চেনা — Kalbela-র মতো সাইট এটা চালায়;
+        //   ব্রাউজারের মতো হেডার দিয়েও বসে না (TLS ফিঙ্গারপ্রিন্ট + JS চেক)।
+        $afiBody403 = (string)$afiHtml;
+        // ★ v4 ফলব্যাক: Cloudflare-চেক সাইট হেডার দিয়ে বসে না, তবে অনেক এমন সাইট Facebook-এর
+        //   লিংক-প্রিভিউ বটকে (facebookexternalhit) ছাড় দেয় — শেয়ার করা লিংকের preview কাজ করা
+        //   চাই বলে। সেই বট-পরিচয়ে একবার আবার চেষ্টা — Kalbela এই পথে পুরো পেজ দেয় (200 OK)।
+        if ($afiCode === 403 || $afiCode === 503 || $afiHtml === false || trim((string)$afiHtml) === '') {
+            $afiCh2 = curl_init($afiUrl);
+            curl_setopt_array($afiCh2, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_MAXREDIRS => 4,
+                CURLOPT_TIMEOUT => 25,
+                CURLOPT_CONNECTTIMEOUT => 10,
+                CURLOPT_USERAGENT => 'facebookexternalhit/1.1 (+http://www.facebook.com/tac)',
+                CURLOPT_ENCODING => '',
+                CURLOPT_SSL_VERIFYPEER => false,
+                CURLOPT_SSL_VERIFYHOST => 0,
+                CURLOPT_HTTPHEADER => [
+                    'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                    'Accept-Language: bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7',
+                ],
+            ]);
+            $afiHtml2 = curl_exec($afiCh2);
+            $afiCode2 = (int)curl_getinfo($afiCh2, CURLINFO_HTTP_CODE);
+            $afiEff2 = (string)curl_getinfo($afiCh2, CURLINFO_EFFECTIVE_URL);
+            if ($afiHtml2 !== false && trim((string)$afiHtml2) !== '' && $afiCode2 < 400 && stripos((string)$afiHtml2, 'just a moment') === false) {
+                $afiHtml = $afiHtml2;
+                $afiCode = $afiCode2;
+                $afiCType = (string)curl_getinfo($afiCh2, CURLINFO_CONTENT_TYPE);
+                if ($afiEff2 !== '') $afiEff = $afiEff2;
+            } else {
+                // চেক-মার্কার খোঁজার জন্য দুই রেসপন্সের বডিই একসাথে দেখি
+                $afiBody403 .= "\n" . (string)$afiHtml2;
+                if ($afiCode2 > 0) $afiCode = $afiCode2;
+            }
+        }
+        if ($afiHtml === false || trim((string)$afiHtml) === '' || $afiCode >= 400) {
+            if (stripos($afiBody403, 'just a moment') !== false || stripos($afiBody403, 'challenges.cloudflare.com') !== false || stripos($afiBody403, 'cf-chl') !== false) {
+                $afiFail('এই সাইটটি Cloudflare-এর বট-চেক ("Just a moment…") ব্যবহার করে এবং Facebook-বট পথেও পেজ আসেনি — সার্ভার থেকে এমন পেজ আনা সম্ভব নয়। লিংকটি ব্রাউজারে খুলে লেখা ও ছবি হাতে কপি করে বসান। / That site uses a Cloudflare browser challenge and the Facebook-bot fallback did not get through; server-side import is not possible — please copy the article manually.');
+            }
+            $afiFail('ওই সাইট থেকে পেজ আনা যায়নি (HTTP ' . ($afiCode > 0 ? $afiCode : 'failed') . ')। লিংকটি ঠিক আছে কিনা আবার দেখুন। / Could not download that page.');
+        }
+    }
+    if (strlen($afiHtml) > 4000000) $afiHtml = substr($afiHtml, 0, 4000000);
+
+    // ---------- ৩) charset → UTF-8 ----------
+    $afiCharset = '';
+    if (preg_match('~charset\s*=\s*["\']?([a-z0-9_\-]+)~i', $afiCType, $afiM)) $afiCharset = $afiM[1];
+    if ($afiCharset === '' && preg_match('~<meta[^>]+charset\s*=\s*["\']?([a-z0-9_\-]+)~i', substr($afiHtml, 0, 4000), $afiM)) $afiCharset = $afiM[1];
+    if ($afiCharset !== '' && !preg_match('~utf-?8~i', $afiCharset)) {
+        $afiConv = @mb_convert_encoding($afiHtml, 'UTF-8', strtoupper($afiCharset));
+        if ($afiConv !== false && trim($afiConv) !== '') $afiHtml = $afiConv;
+    }
+
+    // ---------- ৪) DOM তৈরি ----------
+    $afiDom = new DOMDocument();
+    libxml_use_internal_errors(true);
+    $afiDom->loadHTML('<?xml encoding="utf-8" ?>' . $afiHtml);
+    libxml_clear_errors();
+    $afiXp = new DOMXPath($afiDom);
+
+    // ---------- ৫) JSON-LD articleBody খোঁজা ----------
+    $afiLd = null;
+    foreach ($afiXp->query('//script[@type="application/ld+json"]') as $afiSc) {
+        $afiRaw = trim((string)$afiSc->nodeValue);
+        if ($afiRaw === '') continue;
+        // ★ v4: কিছু সাইট (যেমন Kalbela) JSON-LD string-এর ভেতরে raw control character (escape
+        //   না-করা লাইন-ভাঙা) রেখে দেয় — সেটা JSON-এ বৈধ না, json_decode ফেল করে, ফলে পরিষ্কার
+        //   ফুল-টেক্সট হাতছাড়া হয়ে DOM-জাঞ্জ ঢুকে যায়। মিনি-স্ক্যানারে string-এর ভেতরের control
+        //   char স্পেস বানাই (string-এর বাইরের whitespace অক্ষত থাকে) — বৈধ JSON-এ কিছুই বদলায় না।
+        $afiFixed = ''; $afiIns = false; $afiEsc = false;
+        $afiLen = strlen($afiRaw);
+        for ($i = 0; $i < $afiLen; $i++) {
+            $c = $afiRaw[$i];
+            if ($afiEsc) { $afiEsc = false; $afiFixed .= $c; continue; }
+            if ($c === '\\') { $afiEsc = true; $afiFixed .= $c; continue; }
+            if ($c === '"') { $afiIns = !$afiIns; $afiFixed .= $c; continue; }
+            if ($afiIns && ord($c) < 32) { $afiFixed .= ($c === "\t") ? '\\t' : '\\n'; continue; }
+            $afiFixed .= $c;
+        }
+        $afiDec = json_decode($afiFixed, true);
+        if (!is_array($afiDec)) $afiDec = json_decode('[' . $afiFixed . ']', true); // কিছু সাইট একাধিক object কমা দিয়ে জোড়ে
+        if (!is_array($afiDec)) continue;
+        afiLdFind($afiDec, $afiLd);
+        if ($afiLd !== null) break;
+    }
+
+    // ---------- ৬) মূল লেখা (content) ----------
+    $afiContent = '';
+    if ($afiLd) {
+        $afiBody = str_replace(["\r\n", "\r"], "\n", (string)$afiLd['articleBody']);
+        // ★ কিছু সাইট (যেমন Prothom Alo) articleBody-তে টেক্সটের বদলে HTML পাঠায় — আবার কোথাও কোথাও
+        //   সেই HTML-টাও entity-encode করা (&lt;p&gt;) থাকে। দুই আকারই ধরা হয়, তারপর একই sanitizer দিয়ে পরিষ্কার।
+        if (!preg_match('~<(p|br|div|h[1-6])\b~i', $afiBody) && preg_match('~&lt;(p|br|div|h[1-6])(&gt;|\s)~i', $afiBody)) {
+            $afiBody = html_entity_decode($afiBody, ENT_QUOTES, 'UTF-8');
+        }
+        if (preg_match('~<(p|br|div|h[1-6])\b~i', $afiBody)) {
+            $afiLDom = new DOMDocument();
+            libxml_use_internal_errors(true);
+            $afiLDom->loadHTML('<?xml encoding="utf-8" ?><div>' . $afiBody . '</div>');
+            libxml_clear_errors();
+            $afiLRoot = $afiLDom->getElementsByTagName('div')->item(0);
+            if ($afiLRoot) { $afiChars = 0; afiExtractBlock($afiLRoot, $afiEff, $afiContent, $afiChars, 1); }
+        } else {
+            // সাধারণ সাইট: টেক্সট — নতুন লাইনের ভিত্তিতে প্যারাগ্রাফ
+            $afiCount = 0;
+            foreach (preg_split('~\n+~', $afiBody) as $afiPara) {
+                $afiPara = trim($afiPara);
+                if ($afiPara === '' || afiIsJunk($afiPara, 1) || ++$afiCount > 200) continue;
+                $afiContent .= '<p>' . htmlspecialchars($afiPara, ENT_QUOTES, 'UTF-8') . '</p>';
+            }
+        }
+    }
+    if (mb_strlen(strip_tags($afiContent)) < 80) {
+        // ---------- ৬-খ) DOM ফলব্যাক ----------
+        $afiRoots = [];
+        foreach (['//*[@itemprop="articleBody"]', '//article'] as $afiQ) {
+            $afiNl = $afiXp->query($afiQ);
+            if ($afiNl) foreach ($afiNl as $afiN) $afiRoots[] = $afiN;
+        }
+        foreach (['articleBody', 'article-body', 'article_content', 'jw_detail', 'news-content', 'news_content', 'story-content', 'story_content', 'post-content', 'post_content', 'entry-content', 'entry_content', 'content-detail', 'content_detail', 'news-detail', 'news_detail', 'news-body', 'newsbody', 'detail-text', 'detail_text', 'article-content', 'article_content', 'news_article_content'] as $afiCls) {
+            $afiNl = $afiXp->query('//*[contains(@class,"' . $afiCls . '")]');
+            if ($afiNl) foreach ($afiNl as $afiN) $afiRoots[] = $afiN;
+        }
+        $afiBestRoot = null; $afiBestScore = 0;
+        foreach ($afiRoots as $afiR) {
+            $afiScore = 0;
+            foreach ($afiR->getElementsByTagName('p') as $afiP) $afiScore += mb_strlen(trim($afiP->textContent));
+            if ($afiScore > $afiBestScore) { $afiBestScore = $afiScore; $afiBestRoot = $afiR; }
+        }
+        $afiContent = '';
+        if ($afiBestRoot) { $afiChars = 0; afiExtractBlock($afiBestRoot, $afiEff, $afiContent, $afiChars); }
+        if (mb_strlen(strip_tags($afiContent)) < 80) { // একদম শেষ চেষ্টা — পুরো body (জাঙ্ক-ফিল্টার সাইডবার আটকাবে)
+            $afiBodyN = $afiXp->query('//body');
+            if ($afiBodyN && $afiBodyN->length) { $afiContent = ''; $afiChars = 0; afiExtractBlock($afiBodyN->item(0), $afiEff, $afiContent, $afiChars); }
+        }
+    }
+    if (mb_strlen($afiContent) > 60000) $afiContent = mb_substr($afiContent, 0, 60000);
+
+    // ---------- ৭) টাইটেল / ছবি / Author / Tags / Description ----------
+    $afiTitle = '';
+    if ($afiLd) $afiTitle = trim((string)($afiLd['headline'] ?? $afiLd['name'] ?? ''));
+    if ($afiTitle === '') $afiTitle = afiMetaVal($afiXp, ['og:title', 'twitter:title']);
+    if ($afiTitle === '') { $afiTl = $afiXp->query('//title'); if ($afiTl && $afiTl->length) $afiTitle = trim((string)$afiTl->item(0)->textContent); }
+    $afiTitle = trim(preg_replace('~\s+~', ' ', $afiTitle));
+    if (mb_strlen($afiTitle) > 300) $afiTitle = mb_substr($afiTitle, 0, 300);
+
+    $afiImage = afiAbsUrl(afiMetaVal($afiXp, ['og:image', 'og:image:url', 'twitter:image']), $afiEff);
+    if ($afiImage === '' && $afiLd) $afiImage = afiAbsUrl(afiLdImg($afiLd['image'] ?? ''), $afiEff);
+    if ($afiImage !== '' && !preg_match('~^https?://~i', $afiImage)) $afiImage = '';
+
+    $afiAuthor = '';
+    if ($afiLd) {
+        $afiAu = $afiLd['author'] ?? '';
+        if (is_string($afiAu)) $afiAuthor = trim($afiAu);
+        elseif (is_array($afiAu)) {
+            if (!empty($afiAu['name'])) $afiAuthor = trim((string)$afiAu['name']);
+            else foreach ($afiAu as $afiA2) {
+                if (is_array($afiA2) && !empty($afiA2['name'])) { $afiAuthor = trim((string)$afiA2['name']); break; }
+                if (is_string($afiA2)) { $afiAuthor = trim($afiA2); break; }
+            }
+        }
+    }
+    if ($afiAuthor === '' || preg_match('~^https?://~i', $afiAuthor)) $afiAuthor = preg_match('~^https?://~i', $afiAuthor) ? '' : afiMetaVal($afiXp, ['author', 'article:author']);
+    if ($afiAuthor !== '' && preg_match('~^https?://~i', $afiAuthor)) $afiAuthor = '';
+    if (mb_strlen($afiAuthor) > 120) $afiAuthor = mb_substr($afiAuthor, 0, 120);
+
+    $afiTags = [];
+    if ($afiLd) {
+        $afiKw = $afiLd['keywords'] ?? '';
+        if (is_string($afiKw) && $afiKw !== '') { foreach (explode(',', $afiKw) as $afiT) { $afiT = trim($afiT); if ($afiT !== '' && mb_strlen($afiT) <= 40) $afiTags[] = $afiT; } }
+        elseif (is_array($afiKw)) { foreach ($afiKw as $afiT) { $afiT = is_string($afiT) ? trim($afiT) : ''; if ($afiT !== '' && mb_strlen($afiT) <= 40) $afiTags[] = $afiT; } }
+        if (!empty($afiLd['articleSection']) && is_string($afiLd['articleSection']) && mb_strlen($afiLd['articleSection']) <= 40) $afiTags[] = trim($afiLd['articleSection']);
+    }
+    $afiNk = afiMetaVal($afiXp, ['news_keywords']);
+    if ($afiNk !== '') { foreach (explode(',', $afiNk) as $afiT) { $afiT = trim($afiT); if ($afiT !== '' && mb_strlen($afiT) <= 40) $afiTags[] = $afiT; } }
+    foreach ($afiXp->query('//meta[@property="article:tag"]/@content | //meta[@name="article:tag"]/@content') as $afiC) { $afiT = trim((string)$afiC->nodeValue); if ($afiT !== '' && mb_strlen($afiT) <= 40) $afiTags[] = $afiT; }
+    $afiTags = array_values(array_unique(array_slice($afiTags, 0, 12)));
+
+    // ---------- ৭-গ) ★ v5: tag অটো-বাংলা ----------
+    // Anandabazar / Ei Samay-জাতীয় সাইট tag ইংরেজিতে দেয় ("Uttar Pradesh Assembly
+    // Election 2027", "Yogi Adityanath"…)। বাংলা অক্ষর নেই এমন tag গুলো Google-এর মুক্ত
+    // translate endpoint-এ (clients5.google.com — API key লাগে না) এক রিকোয়েস্টে
+    // পাঠিয়ে বাংলা করা হয়; fail হলে আসল tag-ই থাকে — কিছুই নষ্ট হয় না।
+    $afiBnTags = [];
+    foreach ($afiTags as $afiI => $afiT) {
+        if (preg_match('~[\x{0980}-\x{09FF}]~u', $afiT)) continue; // এই tag বাংলাতেই আছে
+        $afiT = trim(preg_replace('~[-_]+~u', ' ', $afiT)); // slug (yogi-adityanath) → শব্দ
+        if ($afiT !== '') $afiBnTags[$afiI] = $afiT;
+    }
+    if ($afiBnTags) {
+        $afiTrCh = curl_init('https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=bn&q=' . rawurlencode(implode("\n", $afiBnTags)));
+        curl_setopt_array($afiTrCh, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 8,
+            CURLOPT_CONNECTTIMEOUT => 4,
+            CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => 0,
+        ]);
+        $afiTrRaw = curl_exec($afiTrCh);
+        $afiTrCode = (int)curl_getinfo($afiTrCh, CURLINFO_HTTP_CODE);
+        $afiTrOut = null;
+        if ($afiTrRaw !== false && $afiTrCode < 400) {
+            $afiTrDec = json_decode((string)$afiTrRaw, true);
+            // dict-chrome-ex একটাই string ফেরত দেয় — লাইন-ভাঙায় ভাগ করলেই প্রতিটা tag-এর অনুবাদ
+            if (is_array($afiTrDec) && isset($afiTrDec[0]) && is_string($afiTrDec[0])) $afiTrOut = explode("\n", $afiTrDec[0]);
+        }
+        // লাইন-সংখ্যা না মিললে অনুবাদ বাদ — ভুল জায়গায় বসে যাওয়া আটকাতে
+        if ($afiTrOut !== null && count($afiTrOut) === count($afiBnTags)) {
+            $afiKeys = array_keys($afiBnTags);
+            foreach ($afiKeys as $afiJ => $afiI) {
+                $afiNew = trim((string)($afiTrOut[$afiJ] ?? ''));
+                if ($afiNew !== '' && preg_match('~[\x{0980}-\x{09FF}]~u', $afiNew)) $afiTags[$afiI] = $afiNew;
+            }
+        }
+    }
+
+    $afiDesc = '';
+    if ($afiLd && !empty($afiLd['description']) && is_string($afiLd['description'])) $afiDesc = trim($afiLd['description']);
+    if ($afiDesc === '') $afiDesc = afiMetaVal($afiXp, ['og:description', 'description', 'twitter:description']);
+    if (mb_strlen($afiDesc) > 500) $afiDesc = mb_substr($afiDesc, 0, 500);
+
+    // ---------- ৮) ফল ----------
+    if ($afiTitle === '' && mb_strlen(strip_tags($afiContent)) < 80) {
+        $afiFail('খবরের লেখা পাওয়া যায়নি — লিংকটি কোনো নিউজ আর্টিকেলের সরাসরি লিংক কিনা দেখে নিন (সাইটটি হয়তো লেখা লুকিয়ে রাখে)। / Could not extract article text.');
+    }
+    echo json_encode([
+        'title' => $afiTitle,
+        'content' => $afiContent,
+        'description' => $afiDesc,
+        'image' => $afiImage,
+        'author' => $afiAuthor,
+        'tags' => $afiTags,
+        'source' => $afiEff,
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+// ========================================== ★ v2: News Link Auto Import — Feature Image proxy endpoint ==========================================
+// api_fetch_news-এর রেসপন্সের "image" (og:image / শিরোনাম-ছবির লিংক) ব্রাউজার সরাসরি নামাতে পারে না
+// (ক্রস-ডোমেইন সীমাবদ্ধতা)। তাই Add/Edit News প্যানেলের স্ক্রিপ্ট এই endpoint-কে ডাকে:
+//   ?page=admin_dashboard&section=api_fetch_news_image&url=<ছবির লিংক>&src=<নিউজ পেজের লিংক>
+// সার্ভার নিজে ছবিটি নামিয়ে ব্রাউজারকে ফেরত দেয় → JS সেটিকে আসল File বানিয়ে "Feature Image"-র
+// file input-এ বসায়। ফলে আপলোড → ভ্যালিডেশন → ওয়াটারমার্ক → নামকরণ — সব আগের মতোই চলে।
+// SSRF-রক্ষা api_fetch_news-এর মতোই (লোকাল/প্রাইভেট ঠিকানা ব্লক), সাইজ-সীমা ৫MB (আপলোড নিয়মের সমান)।
+if ($section === "api_fetch_news_image") {
+    @set_time_limit(60);
+    $afiiUrl = trim((string)($_GET['url'] ?? ''));
+    $afiiSrc = trim((string)($_GET['src'] ?? ''));
+    $afiiFail = function ($m) { http_response_code(502); header('Content-Type: application/json; charset=utf-8'); echo json_encode(['error' => $m], JSON_UNESCAPED_UNICODE); exit; };
+
+    // ---------- ১) লিংক যাচাই (api_fetch_news-এর মতোই) ----------
+    if (!preg_match('~^https?://[^\s]+$~i', $afiiUrl)) $afiiFail('invalid url');
+    $afiiHost = strtolower((string)parse_url($afiiUrl, PHP_URL_HOST));
+    $afiiIp = filter_var($afiiHost, FILTER_VALIDATE_IP) ? $afiiHost : @gethostbyname($afiiHost);
+    if ($afiiHost === '' || $afiiHost === 'localhost' || preg_match('~\.(local|internal|test|localhost)$~i', $afiiHost)
+        || (filter_var($afiiIp, FILTER_VALIDATE_IP) && !filter_var($afiiIp, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE))) {
+        $afiiFail('not allowed');
+    }
+
+    // ---------- ২) ছবি ডাউনলোড ----------
+    // src (নিউজ পেজের লিংক) থাকলে সেটিকে Referer হিসেবে পাঠানো হয় — অনেক CDN নির্দিষ্ট
+    // সাইট থেকে আসার প্রত্যাশা করে, নাহলে ছবি আনতে দেয় না।
+    // ★ Accept-হেডারে avif বাদ — অনেক CDN (imgix-জাতীয়, যেমন Prothom Alo-র মিডিয়া) ব্রাউজারের
+    //   অর্ডার দেখে কনটেন্ট-নেগোশিয়েট করে avif পাঠায়, অথচ আপলোড-নিয়মে avif নেই। তাই এখানে
+    //   শুধু অনুমোদিত ফরম্যাট (jpg/png/gif/webp) চাওয়া হয় → CDN সবসময় জোড়া-দেওয়া ফরম্যাট দেয়।
+    $afiiCh = curl_init($afiiUrl);
+    curl_setopt_array($afiiCh, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS => 4,
+        CURLOPT_TIMEOUT => 20,
+        CURLOPT_CONNECTTIMEOUT => 8,
+        CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        CURLOPT_ENCODING => '',
+        CURLOPT_SSL_VERIFYPEER => false,
+        CURLOPT_SSL_VERIFYHOST => 0,
+        // ★ ছবির জন্যও ব্রাউজারের মতো Sec-Fetch-হেডার (আসল পেজ থেকে ছবি লোড হয় যেমন) —
+        //   Accept-এ avif বাদ (আপলোড-নিয়মে নেই), নাহলে কিছু CDN সেটাই ফেরত দেয়।
+        CURLOPT_HTTPHEADER => [
+            'Accept: image/jpeg,image/png,image/gif,image/webp,image/*;q=0.8,*/*;q=0.5',
+            'Accept-Language: bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7',
+            'Sec-Fetch-Dest: image',
+            'Sec-Fetch-Mode: no-cors',
+            'Sec-Fetch-Site: cross-site',
+        ],
+    ] + (preg_match('~^https?://[^\s]+$~i', $afiiSrc) ? [CURLOPT_REFERER => $afiiSrc] : []));
+    $afiiData = curl_exec($afiiCh);
+    $afiiCode = (int)curl_getinfo($afiiCh, CURLINFO_HTTP_CODE);
+    // ★ curl_close() ইচ্ছা করে বাদ — PHP 8.5+ এ Deprecated notice এখানেও JSON-এর ভেতরে ঢুকে response নষ্ট করতে পারে।
+    if ($afiiData === false || trim((string)$afiiData) === '' || $afiiCode >= 400) {
+        // ছবির হোস্টও Cloudflare-চেকে আটকে থাকতে পারে — Facebook-প্রিভিউ-বট পরিচয়ে একবার আবার
+        // চেষ্টা (Kalbela-র ছবি-সার্ভার ব্রাউজার-UA-তে 403 দেয়, কিন্তু facebookexternalhit ছাড় দেয়)
+        $afiiBody403 = (string)$afiiData;
+        $afiiCh2 = curl_init($afiiUrl);
+        curl_setopt_array($afiiCh2, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS => 4,
+            CURLOPT_TIMEOUT => 20,
+            CURLOPT_CONNECTTIMEOUT => 8,
+            CURLOPT_USERAGENT => 'facebookexternalhit/1.1 (+http://www.facebook.com/tac)',
+            CURLOPT_ENCODING => '',
+            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => 0,
+            CURLOPT_HTTPHEADER => [
+                'Accept: image/jpeg,image/png,image/gif,image/webp,image/*;q=0.8,*/*;q=0.5',
+                'Accept-Language: bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7',
+            ],
+        ] + (preg_match('~^https?://[^\s]+$~i', $afiiSrc) ? [CURLOPT_REFERER => $afiiSrc] : []));
+        $afiiData2 = curl_exec($afiiCh2);
+        $afiiCode2 = (int)curl_getinfo($afiiCh2, CURLINFO_HTTP_CODE);
+        if ($afiiData2 !== false && trim((string)$afiiData2) !== '' && $afiiCode2 < 400) {
+            $afiiData = $afiiData2;
+            $afiiCode = $afiiCode2;
+        } else {
+            $afiiBody403 .= "\n" . (string)$afiiData2;
+            if ($afiiCode2 > 0) $afiiCode = $afiiCode2;
+        }
+        if ($afiiData === false || trim((string)$afiiData) === '' || $afiiCode >= 400) {
+            if (stripos($afiiBody403, 'just a moment') !== false || stripos($afiiBody403, 'challenges.cloudflare.com') !== false) $afiiFail('cloudflare blocked');
+            $afiiFail('download failed (HTTP ' . ($afiiCode > 0 ? $afiiCode : 'error') . ')');
+        }
+    }
+    if (strlen($afiiData) < 100) $afiiFail('empty image');
+    if (strlen($afiiData) > 5 * 1024 * 1024) $afiiFail('too big (max 5MB)');
+
+    // ---------- ৩) আসল ছবি কিনা যাচাই (finfo + getimagesize, handleUpload-এর নিয়ম মেনে) ----------
+    $afiiMime = (string)@(new finfo(FILEINFO_MIME_TYPE))->buffer($afiiData);
+    if (!in_array($afiiMime, ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp'], true)) $afiiFail('not an image (' . $afiiMime . ')');
+    if (!@getimagesizefromstring($afiiData)) $afiiFail('not a valid image');
+
+    header('Content-Type: ' . $afiiMime);
+    header('Content-Length: ' . strlen($afiiData));
+    header('Cache-Control: no-store');
+    echo $afiiData;
+    exit;
+}
+
 if ($section === "api_nse_data") {
     header('Content-Type: application/json; charset=utf-8'); @session_write_close();
     $cd = __DIR__ . '/../cache'; if (!is_dir($cd)) @mkdir($cd, 0755, true);
@@ -827,12 +1376,14 @@ try { $pdo->exec("ALTER TABLE news MODIFY updated_at DATETIME DEFAULT NULL"); } 
 // rows carrying a real edit-time stamp keep it — the day of the last save is shown as "Last Updated".
 try { $pdo->exec("UPDATE news SET updated_at = created_at WHERE updated_at IS NULL"); } catch (PDOException $e) {}
 try { $pdo->exec("ALTER TABLE news ADD COLUMN headline VARCHAR(255) DEFAULT NULL AFTER title"); } catch (PDOException $e) {}
-// ★ FIX (news headline NULL in DB): rows saved before the headline column existed keep headline = NULL
-// (ALTER TABLE ADD COLUMN fills existing rows with the column default, which is NULL). Fill every
-// NULL/empty headline with the news title — the same fallback the single-post view already uses —
-// and keep sweeping on every load so the headline column is never NULL/empty again. Idempotent:
-// rows that already have a real headline are never touched.
-try { $pdo->exec("UPDATE news SET headline = title WHERE headline IS NULL OR headline = ''"); } catch (PDOException $e) {}
+// ★ FIX (news headline NULL in DB) + ★ FIX (user request: clearing the headline field must DELETE it):
+// NULL now only means "legacy row saved before the headline column existed" (ALTER TABLE ADD COLUMN
+// fills existing rows with the column default, which is NULL) — those get back-filled with the title
+// once, so nothing public ever shows an empty headline. A user-cleared headline is saved as ''
+// (never NULL) and must STAY empty — the sweep deliberately does NOT touch '' rows, and the
+// add/edit handlers below no longer replace an empty headline with the title. The single-post view
+// already falls back to the main Title for a NULL/empty headline (same as before).
+try { $pdo->exec("UPDATE news SET headline = title WHERE headline IS NULL"); } catch (PDOException $e) {}
 // ========================================== Breaking News from Add News Section ==========================================
 // Add is_breaking column to news table - checkbox in Add News form toggles breaking tracker on frontend
 try { $pdo->exec("ALTER TABLE news ADD COLUMN is_breaking TINYINT(1) NOT NULL DEFAULT 0 AFTER is_featured"); } catch (PDOException $e) {}
@@ -856,9 +1407,9 @@ if ($section === "add" && $_SERVER["REQUEST_METHOD"] === "POST") {
     else {
         $addData["title"] = trim($_POST["title"] ?? "");
         $addData["headline"] = trim($_POST["headline"] ?? "");
-        // ★ FIX (news headline NULL in DB): never save NULL/empty — fall back to the title,
-        // which is exactly what the single-post view displays when no custom headline is given.
-        if ($addData["headline"] === "") $addData["headline"] = $addData["title"];
+        // ★ FIX (user request): an empty "Single Post Headline (Optional)" saves as '' — the
+        // single-post view falls back to the main Title when no custom headline is given.
+        // Never force the title in here: that made it impossible to delete a custom headline.
         $addData["content"] = $_POST["content"] ?? "";
         $addData["tags"] = trim($_POST["tags"] ?? "");
         // ★ Multiple categories: checkboxes post categories[] in DOM order; the first valid one
@@ -958,9 +1509,10 @@ if ($section === "edit") {
         else {
             $editData["title"] = trim($_POST["title"] ?? "");
             $editData["headline"] = trim($_POST["headline"] ?? "");
-            // ★ FIX (news headline NULL in DB): never save NULL/empty — fall back to the title,
-            // which is exactly what the single-post view displays when no custom headline is given.
-            if ($editData["headline"] === "") $editData["headline"] = $editData["title"];
+            // ★ FIX (user request): clearing the "Single Post Headline (Optional)" field and saving
+            // must actually DELETE the custom headline — empty stays empty (saved as ''), the
+            // single-post view then falls back to the main Title. Never force the title in here:
+            // the old fallback silently resurrected the headline on every save.
             $editData["content"] = $_POST["content"] ?? "";
             $editData["tags"] = trim($_POST["tags"] ?? "");
             // ★ Multiple categories: same rule as Add — categories[] in DOM order, first = primary.
@@ -2455,9 +3007,274 @@ $reqHistory = array_slice(array_values($__histDedup), 0, 10);
 <?php if ($fS): ?><div class="alert alert-success"><i class="fas fa-check-circle"></i> <?= htmlspecialchars($fS) ?></div><?php endif; ?>
 <form method="POST" action="<?= $fA ?>" enctype="multipart/form-data">
 <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>">
+<!-- ========================================== ★ v1: News Link Auto Import (Add/Edit News) ==========================================
+     নিউজের লিংক নিচের বক্সে পেস্ট করলেই খবরটি নিজে নিজে চলে আসে: Title, Content (এডিটর), Author, Tags,
+     শিরোনাম ছবি — সব একসাথে বসে যায়। বাটনে ক্লিক করারও দরকার নেই (Enter চাপলেও হবে)।
+     v2: শিরোনাম-ছবিটি "Feature Image" ঘরেও অটো বসে যায় — হাতে আপলোড করার মতোই কাজ করে।
+     সার্ভার endpoint: section=api_fetch_news (লেখা) + section=api_fetch_news_image (ছবি-প্রক্সি)। -->
+<div class="panel" id="newsImportPanel" style="border:2px dashed var(--purple);">
+    <div class="panel-header"><div class="panel-title"><i class="fas fa-link" style="color:var(--purple)"></i> News Link Auto Import <span style="font-size:11px;color:var(--muted);font-weight:400">— লিংক পেস্ট করলেই পুরো খবর অটো এডিটরে</span></div></div>
+    <div class="panel-body">
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+            <input type="text" id="newsImportUrl" class="form-input" style="flex:1;min-width:260px" placeholder="যে নিউজটি আনবেন তার লিংক পেস্ট করুন (https://...)" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn btn-primary" id="newsImportBtn"><i class="fas fa-cloud-arrow-down"></i> খবর আনুন</button>
+        </div>
+        <div id="newsImportStatus" style="display:none;margin-top:10px;padding:10px 14px;border-radius:8px;font-size:13px;line-height:1.7;"></div>
+        <div id="newsImportPreview" style="display:none;margin-top:12px;gap:14px;align-items:flex-start;flex-wrap:wrap;">
+            <img id="newsImportThumb" src="" alt="" style="width:120px;height:78px;object-fit:cover;border-radius:8px;border:1px solid var(--border);background:var(--bg);">
+            <div style="flex:1;min-width:220px;">
+                <div id="newsImportMeta" style="font-size:12px;color:var(--muted);margin-bottom:8px;"></div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-gold" id="newsImportInsImg"><i class="fas fa-image"></i> ছবিটি লেখার শুরুতে বসান</button>
+                    <a id="newsImportOpenImg" href="#" target="_blank" rel="noopener" class="btn btn-outline" style="text-decoration:none">ছবি খুলুন / সেভ করুন</a>
+                </div>
+                <div class="form-hint" style="margin-top:8px;">শিরোনাম-ছবিটি লিংক পেস্ট করার সাথে সাথেই উপরের "Feature Image" ঘরেও অটো বসে যায় (আপলোড নিয়ম ও ওয়াটারমার্ক আগের মতোই)। চাইলে ঘরে ক্লিক করে অন্য ছবি বাছাই করতে পারেন।</div>
+            </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:13px;cursor:pointer;"><input type="checkbox" id="newsImportSrcOn" checked> লেখার শেষে সূত্র-লিংক যোগ করা হোক (সূত্র: সাইটের নাম)</label>
+        <div class="form-hint" style="margin-top:6px;">⚠️ অন্য সংবাদমাধ্যমের খবর আনলে প্রয়োজনীয় অনুমতি/স্বীকৃতির নিয়ম মেনে চলুন।</div>
+    </div>
+</div>
+<script>
+/* ===== News Link Auto Import (add-on for admin_dashboard.php) =====
+   লিংক পেস্ট করলেই api_fetch_news endpoint থেকে খবর এনে Title + Content + Author + Tags + ছবি অটো-ফিল।
+   v2: শিরোনাম-ছবিটি api_fetch_news_image প্রক্সি দিয়ে নামিয়ে সত্যিকারের File বানিয়ে "Feature Image"-র
+   file input-এ বসানো হয় — তাই আপলোড/ওয়াটারমার্ক হাতে আপলোডের মতোই চলে।
+   এডিটর: CKEditor 4 → CKEditor 5 → সাধারণ textarea — যেটাই লোড থাকুক, সব সামলায়। */
+(function () {
+    var urlIn = document.getElementById('newsImportUrl');
+    var btn = document.getElementById('newsImportBtn');
+    var statusEl = document.getElementById('newsImportStatus');
+    var prev = document.getElementById('newsImportPreview');
+    var thumb = document.getElementById('newsImportThumb');
+    var metaEl = document.getElementById('newsImportMeta');
+    var insImgBtn = document.getElementById('newsImportInsImg');
+    var openImg = document.getElementById('newsImportOpenImg');
+    var srcChk = document.getElementById('newsImportSrcOn');
+    if (!urlIn || !btn) return;
+    var busy = false, lastImage = '', lastPasted = '';
+
+    function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+    function escAttr(s) { return esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+    function hostOf(u) { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (e) { return String(u || ''); } }
+    function words(n) { return String(n || '').replace(/<[^>]*>/g, ' ').trim().split(/\s+/).filter(Boolean).length; }
+    function isUrl(v) { return /^https?:\/\/\S+$/i.test(v); }
+
+    /* এডিটর খোঁজা: CKEditor 4 (CKEDITOR.instances) → CKEditor 5 (window.editor / window.editors) → textarea #editor1 */
+    function editorApi() {
+        try {
+            if (window.CKEDITOR && CKEDITOR.instances) {
+                for (var k in CKEDITOR.instances) {
+                    var cke = CKEDITOR.instances[k];
+                    if (cke && typeof cke.setData === 'function') {
+                        return { set: function (h) { cke.setData(h); }, get: function () { return cke.getData(); } };
+                    }
+                }
+            }
+        } catch (e) {}
+        try {
+            if (window.editor && typeof window.editor.setData === 'function') {
+                return { set: function (h) { window.editor.setData(h); }, get: function () { return window.editor.getData(); } };
+            }
+        } catch (e2) {}
+        try {
+            if (window.editors) {
+                for (var e3 in window.editors) {
+                    var ed = window.editors[e3];
+                    if (ed && typeof ed.setData === 'function') {
+                        return { set: function (h) { ed.setData(h); }, get: function () { return ed.getData(); } };
+                    }
+                }
+            }
+        } catch (e4) {}
+        var ta = document.getElementById('editor1');
+        if (ta) { return { set: function (h) { ta.value = h; ta.innerHTML = h; }, get: function () { return ta.value || ta.innerHTML || ''; } }; }
+        return null;
+    }
+    function setEditorHtml(h) { var a = editorApi(); if (a) { a.set(h); return true; } return false; }
+    function getEditorHtml() { var a = editorApi(); return a ? (a.get() || '') : ''; }
+
+    function say(msg, type) {
+        if (!statusEl) return;
+        statusEl.style.display = 'block';
+        statusEl.style.background = type === 'err' ? 'rgba(196,30,58,.08)' : (type === 'ok' ? 'rgba(45,80,22,.08)' : 'rgba(107,33,168,.08)');
+        statusEl.style.color = type === 'err' ? 'var(--accent)' : (type === 'ok' ? 'var(--green)' : 'var(--purple)');
+        statusEl.innerHTML = msg;
+    }
+
+    /* ট্যাগ পিল-সিস্টেমে যোগ (Add News-এর নিচের স্ক্রিপ্টে define করা থাকে; না থাকলে hidden input-এ) */
+    function tagAdd(t) {
+        try {
+            if (typeof tagsArray !== 'undefined' && Array.isArray(tagsArray) && typeof renderTagPills === 'function') {
+                if (tagsArray.indexOf(t) === -1) tagsArray.push(t);
+                renderTagPills();
+                return;
+            }
+        } catch (e) {}
+        var hid = document.getElementById('hiddenTagsInput');
+        if (hid) {
+            var cur = hid.value ? hid.value.split(',').map(function (x) { return x.trim(); }).filter(Boolean) : [];
+            if (cur.indexOf(t) === -1) cur.push(t);
+            hid.value = cur.join(', ');
+        }
+    }
+
+    function doFetch() {
+        var v = urlIn.value.trim();
+        if (!isUrl(v)) { say('⚠️ আগে নিউজের লিংক পেস্ট করুন — লিংকটি http/https দিয়ে শুরু হতে হবে।', 'err'); return; }
+        if (busy) return;
+        busy = true;
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> আনা হচ্ছে…';
+        say('⏳ খবর আনা হচ্ছে — বড় পেজে ৫-২০ সেকেড লাগতে পারে, একটু অপেক্ষা করুন…');
+        fetch('?page=admin_dashboard&section=api_fetch_news&url=' + encodeURIComponent(v), { credentials: 'same-origin' })
+            .then(function (r) { return r.text(); })
+            .then(function (txt) {
+                var d;
+                try { d = JSON.parse(txt); } catch (e) { throw new Error('bad-response'); }
+                if (d && d.error) { say('✖ ' + esc(d.error), 'err'); return; }
+                if (!d) { say('✖ সার্ভার থেকে খালি উত্তর এসেছে — আবার চেষ্টা করুন।', 'err'); return; }
+                apply(d, v);
+            })
+            .catch(function () { say('✖ সার্ভার থেকে উত্তর আসেনি — ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।', 'err'); })
+            .then(function () { busy = false; btn.disabled = false; btn.innerHTML = '<i class="fas fa-cloud-arrow-down"></i> খবর আনুন'; });
+    }
+
+    function apply(d, srcUrl) {
+        var bits = [];
+        var titleIn = document.querySelector('input[name="title"]');
+        if (d.title && titleIn) {
+            if (titleIn.value.trim() === '' || titleIn.value.trim() === d.title || confirm('Title ঘরে আগের লেখা আছে — নতুন টাইটেল দিয়ে বদলে দেব?')) {
+                titleIn.value = d.title;
+                bits.push('টাইটেল');
+            }
+        }
+        if (d.content) {
+            var cur = getEditorHtml().replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').trim();
+            if (cur === '' || confirm('এডিটরে আগের লেখা আছে — মুছে নতুন খবরের পুরো লেখা বসানো হবে। ঠিক আছে?')) {
+                var html = d.content;
+                if (srcChk && srcChk.checked) {
+                    html += '<p><em>সূত্র: <a href="' + escAttr(d.source || srcUrl) + '" target="_blank" rel="nofollow noopener">' + esc(hostOf(d.source || srcUrl)) + '</a></em></p>';
+                }
+                if (setEditorHtml(html)) bits.push('পুরো লেখা (' + words(d.content) + ' শব্দ)');
+            }
+        }
+        var auIn = document.querySelector('input[name="author"]');
+        if (d.author && auIn && auIn.value.trim() === '') { auIn.value = d.author; bits.push('Author'); }
+        if (d.tags && d.tags.length) {
+            var n = 0;
+            for (var i = 0; i < d.tags.length && i < 10; i++) { var t = String(d.tags[i]).trim(); if (t !== '') { tagAdd(t); n++; } }
+            if (n) bits.push(n + 'টি ট্যাগ');
+        }
+        lastImage = d.image || '';
+        if (lastImage && prev && thumb) {
+            thumb.src = lastImage;
+            if (openImg) openImg.href = lastImage;
+            prev.style.display = 'flex';
+            if (metaEl) metaEl.innerHTML = 'সূত্র সাইট: <strong>' + esc(hostOf(d.source || srcUrl)) + '</strong> • শিরোনাম ছবি পাওয়া গেছে';
+        } else if (prev) { prev.style.display = 'none'; }
+
+        if (bits.length && d.content) say('✔ খবর এসে গেছে — ' + bits.join(' • ') + '। এবার প্রয়োজনমতো এডিট করে নিন।', 'ok');
+        else if (bits.length && !d.content) say('⚠️ টাইটেল এসেছে, কিন্তু লেখাটি আনা যায়নি — এই সাইট লেখা লুকিয়ে রাখে। Content ঘরে নিজে লিখতে হবে।', 'err');
+        else say('✖ কিছুই আনা যায়নি — লিংকটি একটি নিউজ পেজের সরাসরি লিংক কিনা দেখে নিন।', 'err');
+        if (lastImage) autoFeature(lastImage, d.source || srcUrl);
+    }
+
+    /* ===== v2: Feature Image অটো-ফিল =====
+       আনা শিরোনাম-ছবিটি সার্ভার-প্রক্সি (api_fetch_news_image) থেকে নামিয়ে সত্যিকারের File বানিয়ে
+       #news_image file input-এ বসানো হয় — তাই আপলোড ভ্যালিডেশন, ইউনিক নামকরণ ও ওয়াটারমার্ক
+       সব হাতে আপলোড করার মতোই কাজ করে। পুরোনো ব্রাউজারে না পারলে আগের মতো নিজে আপলোড করার নির্দেশনা দেখায়। */
+    var afiImgTok = 0;
+
+    /* ইমপোর্ট-স্ট্যাটাসের নিচে ছবি-সংক্রান্ত আলাদা লাইন (প্রতিবার আপডেট হয়) */
+    function imgLineSet(html) {
+        var el = document.getElementById('afiImgLine');
+        if (!el && statusEl) {
+            statusEl.appendChild(document.createElement('br'));
+            el = document.createElement('span');
+            el.id = 'afiImgLine';
+            statusEl.appendChild(el);
+        }
+        if (el) el.innerHTML = html;
+    }
+
+    function autoFeature(imgUrl, srcUrl) {
+        /* Feature Image প্যানেল এই স্ক্রিপ্টের নিচে থাকে — তাই এলিমেন্টগুলো এখন (ফেচ শেষে) খোঁজা হয় */
+        var fiIn = document.getElementById('news_image');
+        var fiPrev = document.getElementById('newsImgPreview');
+        var fiArea = document.getElementById('newsImgArea');
+        var tok = ++afiImgTok; /* পাশাপাশি নতুন ফেচ শুরু হলে পুরোনো ফল বাতিলের টোকেন */
+        if (!fiIn || typeof DataTransfer === 'undefined') {
+            imgLineSet('ℹ️ এই ব্রাউজারে ছবিটি Feature Image ঘরে অটো বসানো যায় না — ছবিটি সেভ করে ঘরে নিজে আপলোড করুন।');
+            return;
+        }
+        if (fiIn.files && fiIn.files.length && !confirm('Feature Image ঘরে আগেই একটি ছবি বাছাই করা আছে — নতুন খবরের ছবি দিয়ে বদলে দেব?')) {
+            imgLineSet('↩ Feature Image-এ আগের বাছাই করা ছবিই রাখা হয়েছে।');
+            return;
+        }
+        imgLineSet('⏳ শিরোনাম-ছবিটি Feature Image ঘরে বসানো হচ্ছে…');
+        fetch('?page=admin_dashboard&section=api_fetch_news_image&url=' + encodeURIComponent(imgUrl) + '&src=' + encodeURIComponent(srcUrl || ''), { credentials: 'same-origin' })
+            .then(function (r) {
+                if (!r.ok) {
+                    return r.json().catch(function () { return { error: 'failed' }; }).then(function (j) { throw new Error((j && j.error) ? j.error : 'failed'); });
+                }
+                return r.blob();
+            })
+            .then(function (b) {
+                if (tok !== afiImgTok) return; /* নতুন ফেচ শুরু হয়েছে — এই পুরোনো ফল বাদ */
+                if (!b || b.size < 100) throw new Error('empty');
+                if (b.size > 5 * 1024 * 1024) throw new Error('too big (max 5MB)');
+                var mimes = { 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp' };
+                var ext = mimes[b.type] || 'jpg';
+                var f = new File([b], 'news_import_' + Date.now() + '.' + ext, { type: b.type });
+                var dt = new DataTransfer();
+                dt.items.add(f);
+                fiIn.files = dt.files; /* ← সত্যিকারের ফাইল ইনপুটে বসে গেল — সাবমিটে সাধারণ আপলোডের মতোই যাবে */
+                /* প্রিভিউ + has-image লুক — হাতে ছবি বাছাই করলে যেমন দেখায় তেমনই */
+                if (fiPrev) {
+                    if (fiPrev._afiObjUrl) { try { URL.revokeObjectURL(fiPrev._afiObjUrl); } catch (e0) {} }
+                    fiPrev._afiObjUrl = URL.createObjectURL(b);
+                    fiPrev.src = fiPrev._afiObjUrl;
+                    fiPrev.style.display = 'block';
+                }
+                if (fiArea) {
+                    fiArea.classList.add('has-image');
+                    var junk = fiArea.querySelectorAll('.img-upload-icon, .img-upload-text, .img-upload-hint');
+                    for (var i = 0; i < junk.length; i++) junk[i].style.display = 'none';
+                }
+                imgLineSet('✔ Feature Image-ও বসে গেছে — Save করলে ছবিটি আগের নিয়মেই আপলোড ও ওয়াটারমার্ক হবে।');
+            })
+            .catch(function (e) {
+                if (tok !== afiImgTok) return;
+                var m = String((e && e.message) || '');
+                var why = (m === 'empty' || m === '') ? '' : ' (' + esc(m) + ')';
+                imgLineSet('⚠️ ছবিটি Feature Image-এ আনা যায়নি' + why + ' — "ছবি খুলুন / সেভ করুন" থেকে নিজে সেভ করে ঘরে আপলোড করুন।');
+            });
+    }
+
+    /* "ছবিটি লেখার শুরুতে বসান" — আনা শিরোনাম ছবিটি কনটেন্টের একেবারে শুরুতে বসায় */
+    if (insImgBtn) insImgBtn.onclick = function () {
+        if (!lastImage) return;
+        var imgHtml = '<p><img src="' + escAttr(lastImage) + '" alt="' + escAttr(document.querySelector('input[name="title"]') ? document.querySelector('input[name="title"]').value : '') + '"></p>';
+        setEditorHtml(imgHtml + getEditorHtml());
+        say('✔ ছবিটি লেখার একেবারে শুরুতে বসানো হয়েছে।', 'ok');
+    };
+
+    /* লিংক পেস্ট করামাত্রই অটো-ফেচ (আগের একই লিংক হলে আর ডাকে না) */
+    urlIn.addEventListener('paste', function () {
+        setTimeout(function () {
+            var v = urlIn.value.trim();
+            if (isUrl(v) && v !== lastPasted) { lastPasted = v; doFetch(); }
+        }, 150);
+    });
+    urlIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); doFetch(); } });
+    btn.addEventListener('click', doFetch);
+})();
+</script>
+
 <div class="panel"><div class="panel-header"><div class="panel-title"><i class="fas fa-image"></i> Feature Image</div></div><div class="panel-body">
 <div class="img-upload-area <?= !empty($fD["image"]) ? 'has-image' : '' ?>" id="newsImgArea">
-<input type="file" name="news_image" id="news_image" accept="image/jpeg,image/png,image/gif/image/webp">
+<input type="file" name="news_image" id="news_image" accept="image/jpeg,image/png,image/gif,image/webp">
 <?php if (!empty($fD["image"])): ?>
 <img src="<?= htmlspecialchars($fD["image"]) ?>" class="img-preview" id="newsImgPreview" alt="">
 <div style="margin-top:6px;font-size:11px;color:var(--green);font-weight:600"><i class="fas fa-check-circle"></i> Image exists — selecting a new file will replace it</div>

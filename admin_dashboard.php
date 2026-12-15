@@ -552,7 +552,7 @@ if ($section === "api_ad_click") {
 if ($section === "api_fetch_news") {
     header('Content-Type: application/json; charset=utf-8'); @session_write_close();
     @set_time_limit(60);
-    $afiUrl = trim((string)($_GET['url'] ?? ''));
+    $afiUrl = trim((string)($_GET['url'] ?? $_POST['url'] ?? ''));
     $afiOut = ['title' => '', 'content' => '', 'description' => '', 'image' => '', 'author' => '', 'tags' => [], 'source' => '', 'error' => ''];
     $afiFail = function ($m) use (&$afiOut) { $afiOut['error'] = $m; echo json_encode($afiOut, JSON_UNESCAPED_UNICODE); exit; };
 
@@ -705,6 +705,32 @@ if ($section === "api_fetch_news") {
     }
 
     // ---------- ১) লিংক যাচাই ----------
+    // ========================================== ★ v6: ব্রাউজার-পেস্ট মোড ==========================================
+    // Anandabazar-এর মতো Akamai/Cloudflare-সুরক্ষিত সাইট সার্ভার-রিকোয়েস্ট (PHP curl) চিনে ফেলে
+    // HTTP 403 Access Denied দেয় — হেডার যতই ব্রাউজার-সম করুন না কেন, PHP-র TLS ফিঙ্গারপ্রিন্ট (JA3)
+    // আসল ব্রাউজারের থেকে আলাদা বলেই ধরা পড়ে (শেয়ার্ড হোস্টিং-এ সেটা বদলানোর উপায় নেই)। সমাধান:
+    // অ্যাডমিন নিজের ব্রাউজারে খবরটি খুলবেন (ব্রাউজারকে কেউ ব্লক করে না), Ctrl+U (View Source) →
+    // Ctrl+A → Ctrl+C করে পুরো HTML নিচের "HTML থেকে খবর আনুন" বাটন দিয়ে এই endpoint-এ POST করবেন।
+    // তখন এই ডাউনলোড-ধাপ স্কিপ হয়ে সেই HTML-এর উপরেই বাকি সব এক্সট্রাকশন আগের মতোই চলে —
+    // সার্ভার এই মোডে কোনো নেটওয়ার্ক-কলই করে না, তাই ব্লক-এর প্রশ্নই ওঠে না।
+    $afiPasteHtml = (string)($_POST['html'] ?? '');
+    if (trim($afiPasteHtml) !== '') {
+        if (stripos($afiPasteHtml, '<') === false) {
+            $afiFail('পেস্ট করা লেখাটি কোনো পেজের HTML মনে হচ্ছে না — নিউজ পেজে Ctrl+U চেপে যে সোর্স-কোড আসে, পুরোটা কপি করে আনুন। / The pasted text does not look like page HTML.');
+        }
+        if (strlen($afiPasteHtml) > 4000000) $afiPasteHtml = substr($afiPasteHtml, 0, 4000000);
+        // সোর্স-লিংক না দিলে HTML-এর ভেতরের canonical / og:url থেকে বের করে নেওয়া হয়
+        if ($afiUrl === '' && preg_match('~<link[^>]+rel=["\']canonical["\'][^>]*href=["\']([^"\']+)~i', substr($afiPasteHtml, 0, 30000), $afiM)) $afiUrl = trim($afiM[1]);
+        if ($afiUrl === '' && preg_match('~<meta[^>]+property=["\']og:url["\'][^>]+content=["\']([^"\']+)~i', substr($afiPasteHtml, 0, 30000), $afiM)) $afiUrl = trim($afiM[1]);
+        if ($afiUrl !== '' && !preg_match('~^https?://~i', $afiUrl)) $afiUrl = '';
+        $afiHtml = $afiPasteHtml;
+        $afiCode = 200;
+        $afiCType = '';
+        $afiEff = $afiUrl;
+    }
+    // ★ পেস্ট-মোড না হলেই নিচের লিংক-যাচাই + ডাউনলোড চলে (wrap-এর শেষ-বন্ধনী ডাউনলোড-ধাপের পরে)
+    if (trim($afiPasteHtml) === '') {
+
     if (!preg_match('~^https?://[^\s]+$~i', $afiUrl)) $afiFail('বৈধ http/https লিংক দিন। / Please provide a valid http(s) link.');
     $afiHost = strtolower((string)parse_url($afiUrl, PHP_URL_HOST));
     $afiIp = filter_var($afiHost, FILTER_VALIDATE_IP) ? $afiHost : @gethostbyname($afiHost);
@@ -784,13 +810,53 @@ if ($section === "api_fetch_news") {
                 if ($afiCode2 > 0) $afiCode = $afiCode2;
             }
         }
+        // ★ v6: Wayback Machine ফলব্যাক — সাইট সার্ভার-রিকোয়েস্ট ব্লক (403/503) করলেও, পেজের কপি
+        //   archive.org-এ থাকলে সেখান থেকে আনা যায়। "id_" ফ্ল্যাগ-ওয়ালা আর্কাইভ URL মূল পেজের
+        //   HTML হুবহু ফেরত দেয় (wayback-এর নিজের টুলবার ছাড়া)। নতুন খবর আর্কাইভ হতে কয়েক ঘণ্টা
+        //   লাগতে পারে — তাই এটি কাজ না করলে ওপরের ব্রাউজার-পেস্ট ঘরটিই নিশ্চিত পথ।
+        if ($afiCode === 403 || $afiCode === 503 || $afiHtml === false || trim((string)$afiHtml) === '') {
+            $afiWbCh = curl_init('https://archive.org/wayback/available?url=' . rawurlencode($afiUrl));
+            curl_setopt_array($afiWbCh, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_TIMEOUT => 10,
+                CURLOPT_CONNECTTIMEOUT => 5,
+                CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                CURLOPT_SSL_VERIFYPEER => false,
+                CURLOPT_SSL_VERIFYHOST => 0,
+            ]);
+            $afiWbRaw = curl_exec($afiWbCh);
+            $afiWbDec = ($afiWbRaw !== false) ? json_decode((string)$afiWbRaw, true) : null;
+            $afiWbSnap = (is_array($afiWbDec) && !empty($afiWbDec['archived_snapshots']['closest']['available'])) ? (string)$afiWbDec['archived_snapshots']['closest']['url'] : '';
+            if ($afiWbSnap !== '' && preg_match('~https?://web\.archive\.org/web/(\d{4,14})~i', $afiWbSnap, $afiWbTs)) {
+                $afiWbCh2 = curl_init('https://web.archive.org/web/' . $afiWbTs[1] . 'id_/' . $afiUrl);
+                curl_setopt_array($afiWbCh2, [
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_FOLLOWLOCATION => true,
+                    CURLOPT_TIMEOUT => 15,
+                    CURLOPT_CONNECTTIMEOUT => 5,
+                    CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                    CURLOPT_SSL_VERIFYPEER => false,
+                    CURLOPT_SSL_VERIFYHOST => 0,
+                ]);
+                $afiWbHtml = curl_exec($afiWbCh2);
+                $afiWbCode = (int)curl_getinfo($afiWbCh2, CURLINFO_HTTP_CODE);
+                if ($afiWbHtml !== false && $afiWbCode > 0 && $afiWbCode < 400 && mb_strlen((string)$afiWbHtml) > 2000) {
+                    $afiHtml = (string)$afiWbHtml;
+                    $afiCode = $afiWbCode;
+                    $afiCType = (string)curl_getinfo($afiWbCh2, CURLINFO_CONTENT_TYPE);
+                }
+            }
+        }
+
         if ($afiHtml === false || trim((string)$afiHtml) === '' || $afiCode >= 400) {
             if (stripos($afiBody403, 'just a moment') !== false || stripos($afiBody403, 'challenges.cloudflare.com') !== false || stripos($afiBody403, 'cf-chl') !== false) {
                 $afiFail('এই সাইটটি Cloudflare-এর বট-চেক ("Just a moment…") ব্যবহার করে এবং Facebook-বট পথেও পেজ আসেনি — সার্ভার থেকে এমন পেজ আনা সম্ভব নয়। লিংকটি ব্রাউজারে খুলে লেখা ও ছবি হাতে কপি করে বসান। / That site uses a Cloudflare browser challenge and the Facebook-bot fallback did not get through; server-side import is not possible — please copy the article manually.');
             }
-            $afiFail('ওই সাইট থেকে পেজ আনা যায়নি (HTTP ' . ($afiCode > 0 ? $afiCode : 'failed') . ')। লিংকটি ঠিক আছে কিনা আবার দেখুন। / Could not download that page.');
+            $afiFail('ওই সাইট থেকে পেজ আনা যায়নি (HTTP ' . ($afiCode > 0 ? $afiCode : 'failed') . ') — সাইটটি সম্ভবত বট-সুরক্ষা (Akamai/Cloudflare) দিয়ে সার্ভার-রিকোয়েস্ট আটকে দিচ্ছে। সমাধান: খবরটি ব্রাউজারে খুলে Ctrl+U, Ctrl+A, Ctrl+C করে সোর্স-কোড কপি করুন, তারপর নিচের "সাইট ব্লক করলে? ব্রাউজার থেকে HTML পেস্ট করে আনুন" ঘরে পেস্ট করে "HTML থেকে খবর আনুন" চাপুন। / Server-side download blocked (bot protection) — open the page in your browser, copy the page source (Ctrl+U, Ctrl+A, Ctrl+C) and import it via the paste-HTML box.');
         }
     }
+    } // ★ v6 পেস্ট-মোড: লিংক-মোডের (যাচাই+ডাউনলোড) wrap এখানে শেষ — পেস্ট করা HTML হলে ওই ধাপটাই স্কিপ হয়
     if (strlen($afiHtml) > 4000000) $afiHtml = substr($afiHtml, 0, 4000000);
 
     // ---------- ৩) charset → UTF-8 ----------
@@ -3019,6 +3085,25 @@ $reqHistory = array_slice(array_values($__histDedup), 0, 10);
             <input type="text" id="newsImportUrl" class="form-input" style="flex:1;min-width:260px" placeholder="যে নিউজটি আনবেন তার লিংক পেস্ট করুন (https://...)" autocomplete="off" spellcheck="false">
             <button type="button" class="btn btn-primary" id="newsImportBtn"><i class="fas fa-cloud-arrow-down"></i> খবর আনুন</button>
         </div>
+        <details id="newsImportPasteBox" style="margin-top:10px;border:1px dashed var(--purple);border-radius:8px;padding:0 12px;background:rgba(107,33,168,.04)">
+            <summary style="cursor:pointer;padding:10px 0;font-size:13px;font-weight:600;color:var(--purple)"><i class="fas fa-clipboard"></i> সাইট ব্লক করলে? ব্রাউজার থেকে HTML পেস্ট করে আনুন</summary>
+            <div style="padding-bottom:12px">
+                <ol class="form-hint" style="margin:0 0 8px;padding-left:20px;line-height:1.9">
+                    <li>নিউজের লিংকটি ব্রাউজারের নতুন ট্যাবে খুলুন (ব্রাউজারকে কেউ ব্লক করে না)।</li>
+                    <li>কিবোর্ডে <b>Ctrl+U</b> চাপুন (View Source) → <b>Ctrl+A</b> (সব সিলেক্ট) → <b>Ctrl+C</b> (কপি)।</li>
+                    <li>নিচের ঘরে <b>Ctrl+V</b> করে "HTML থেকে খবর আনুন" বাটনে চাপুন — Title, পুরো লেখা, Author, ট্যাগ ও ছবি সব আগের মতোই বসে যাবে।</li>
+                </ol>
+                <input type="text" id="newsImportSrcUrl" class="form-input" style="width:100%;margin-bottom:8px" placeholder="নিউজের লিংক (ঐচ্ছিক — দিলে সূত্র-লিংক ও ছবির ঠিকানা নিখুঁত হয়; না দিলে HTML থেকেই খুঁজে নেওয়া হয়)" autocomplete="off" spellcheck="false">
+                <textarea id="newsImportHtml" class="form-input" style="width:100%;height:130px;font-family:ui-monospace,Consolas,monospace;font-size:11px;resize:vertical" placeholder="এখানে পেজের সোর্স-কোড পেস্ট করুন (Ctrl+V)…"></textarea>
+                <div style="display:flex;gap:10px;align-items:center;margin-top:8px;flex-wrap:wrap">
+                    <button type="button" class="btn btn-gold" id="newsImportHtmlBtn"><i class="fas fa-file-code"></i> HTML থেকে খবর আনুন</button>
+                    <label class="btn btn-outline" style="cursor:pointer;text-decoration:none"><i class="fas fa-folder-open"></i> .html ফাইল থেকে <input type="file" id="newsImportHtmlFile" accept=".html,.htm" style="display:none"></label>
+                    <button type="button" class="btn btn-outline" id="newsImportHtmlClear">মুছুন</button>
+                </div>
+                <div class="form-hint" style="margin-top:8px">এই পথ সব সাইটে চলে — এখানে সার্ভার কোনো সাইটের সঙ্গেই কথা বলে না, HTML আপনার ব্রাউজার থেকেই আসে। বিকল্প উপায়: Chrome-এ F12 → Elements ট্যাবে &lt;html&gt;-এর ওপর রাইট-ক্লিক → Copy → Copy outerHTML।</div>
+            </div>
+        </details>
+
         <div id="newsImportStatus" style="display:none;margin-top:10px;padding:10px 14px;border-radius:8px;font-size:13px;line-height:1.7;"></div>
         <div id="newsImportPreview" style="display:none;margin-top:12px;gap:14px;align-items:flex-start;flex-wrap:wrap;">
             <img id="newsImportThumb" src="" alt="" style="width:120px;height:78px;object-fit:cover;border-radius:8px;border:1px solid var(--border);background:var(--bg);">
@@ -3132,7 +3217,7 @@ $reqHistory = array_slice(array_values($__histDedup), 0, 10);
             .then(function (txt) {
                 var d;
                 try { d = JSON.parse(txt); } catch (e) { throw new Error('bad-response'); }
-                if (d && d.error) { say('✖ ' + esc(d.error), 'err'); return; }
+                if (d && d.error) { say('✖ ' + esc(d.error), 'err'); var pbx = document.getElementById('newsImportPasteBox'); if (pbx) pbx.open = true; return; }
                 if (!d) { say('✖ সার্ভার থেকে খালি উত্তর এসেছে — আবার চেষ্টা করুন।', 'err'); return; }
                 apply(d, v);
             })
@@ -3259,6 +3344,60 @@ $reqHistory = array_slice(array_values($__histDedup), 0, 10);
         setEditorHtml(imgHtml + getEditorHtml());
         say('✔ ছবিটি লেখার একেবারে শুরুতে বসানো হয়েছে।', 'ok');
     };
+
+    /* ===== v6: ব্রাউজার-পেস্ট ইমপোর্ট — বট-সুরক্ষিত সাইটের জন্য =====
+       Anandabazar-এর মতো Akamai-সুরক্ষিত সাইট PHP-র সার্ভার-রিকোয়েস্ট 403 দিয়ে ব্লক করে
+       (TLS ফিঙ্গারপ্রিন্ট ধরা পড়ে)। ব্রাউজারে খোলা পেজের সোর্স (Ctrl+U → Ctrl+A → Ctrl+C)
+       এখানে পেস্ট করলে সেটাই সার্ভারে POST হয়ে আগের সব এক্সট্রাকশন দেয় — নেটওয়ার্ক-ব্লক
+       স্পর্শই করে না। */
+    var htmlTa = document.getElementById('newsImportHtml');
+    var htmlSrc = document.getElementById('newsImportSrcUrl');
+    var htmlBtn = document.getElementById('newsImportHtmlBtn');
+    var htmlFile = document.getElementById('newsImportHtmlFile');
+    var htmlClear = document.getElementById('newsImportHtmlClear');
+    var pasteBox = document.getElementById('newsImportPasteBox');
+
+    function doFetchHtml() {
+        if (!htmlTa || busy) return;
+        var raw = htmlTa.value || '';
+        if (raw.replace(/\s+/g, ' ').trim().length < 200 || raw.indexOf('<') === -1) {
+            say('⚠️ এটা পেজের সোর্স-কোড মনে হচ্ছে না — নিউজ পেজে Ctrl+U চেপে যে সোর্স আসে, পুরোটা (Ctrl+A, Ctrl+C) কপি করে আনুন।', 'err');
+            if (pasteBox) pasteBox.open = true;
+            return;
+        }
+        var su = ((htmlSrc && htmlSrc.value.trim()) || urlIn.value.trim() || '');
+        busy = true;
+        htmlBtn.disabled = true;
+        htmlBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> আনা হচ্ছে…';
+        say('⏳ পেস্ট করা HTML থেকে খবর বের করা হচ্ছে…');
+        fetch('?page=admin_dashboard&section=api_fetch_news', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+            body: 'html=' + encodeURIComponent(raw) + (su ? '&url=' + encodeURIComponent(su) : '')
+        })
+            .then(function (r) { return r.text(); })
+            .then(function (txt) {
+                var d;
+                try { d = JSON.parse(txt); } catch (e) { throw new Error('bad-response'); }
+                if (d && d.error) { say('✖ ' + esc(d.error), 'err'); return; }
+                if (!d) { say('✖ সার্ভার থেকে খালি উত্তর এসেছে — আবার চেষ্টা করুন।', 'err'); return; }
+                if (su && urlIn && !urlIn.value.trim()) urlIn.value = su; /* সূত্র-লিংকটি মূল ঘরেও রেখে দিই */
+                apply(d, su);
+            })
+            .catch(function () { say('✖ HTML পাঠানো যায়নি — আবার চেষ্টা করুন।', 'err'); })
+            .then(function () { busy = false; htmlBtn.disabled = false; htmlBtn.innerHTML = '<i class="fas fa-file-code"></i> HTML থেকে খবর আনুন'; });
+    }
+    if (htmlBtn) htmlBtn.addEventListener('click', doFetchHtml);
+    if (htmlClear) htmlClear.addEventListener('click', function () { if (htmlTa) { htmlTa.value = ''; htmlTa.focus(); } });
+    if (htmlFile) htmlFile.addEventListener('change', function () {
+        var f = htmlFile.files && htmlFile.files[0];
+        if (!f || !htmlTa) return;
+        var rd = new FileReader();
+        rd.onload = function () { htmlTa.value = String(rd.result || ''); doFetchHtml(); };
+        rd.readAsText(f, 'UTF-8');
+    });
+
 
     /* লিংক পেস্ট করামাত্রই অটো-ফেচ (আগের একই লিংক হলে আর ডাকে না) */
     urlIn.addEventListener('paste', function () {

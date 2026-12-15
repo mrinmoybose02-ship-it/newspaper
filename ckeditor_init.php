@@ -12,6 +12,13 @@
  *        $ck_part = 'init';  include __DIR__ . '/ckeditor_init.php';
  *
  * Ei file-ti admin_dashboard.php er sathe EKII FOLDER-e rakhte hobe.
+ *
+ * ★ LANGUAGE ENGINE (v18): English→Bengali list + bhasha-rupantor er
+ * puro code ekhon alada file "lang_convert.js"-e. Ei file theke shudhu
+ * <script src="lang_convert.js"> diye link kora hoy — tai lang_convert.js
+ * file-tio admin_dashboard.php-r EKII FOLDER-e rakhte hobe. Bhasha-r
+ * shobdo-talikay notun word jog korte hole lang_convert.js badlaben,
+ * ei file na.
  * -------------------------------------------------------------
  */
 
@@ -28,6 +35,13 @@ if (($ck_part ?? '') === 'head') {
     // মোডে চলবে। ফাইলটা না থাকলে টুলবারের "Upload from Computer" বাটন ছবিটা
     // base64 করে সরাসরি এডিটরে বসাবে — দুই ক্ষেত্রেই কাজ করে, কোনো error আসবে না।
     $ck_server_upload = is_file(__DIR__ . '/ckeditor_upload.php');
+
+    // ★ LANGUAGE ENGINE (আলাদা ফাইল, নতুন): বাংলিশ→বাংলা অভিধান + হরফ-নিয়ম,
+    // বাংলা→বাংলিশ, অনুবাদ (MyMemory) আর কুইক-কনভার্ট — পুরো কোড এখন
+    // lang_convert.js ফাইলে। এখানে শুধু লিংক — ফাইলটা এই ফাইলের একই ফোল্ডারে
+    // রাখতে হবে (admin_dashboard.php-র পাশে)। ফাইল না পাওয়া গেলে ভাষা-বদল
+    // বাটন নোটিশ দেখাবে, বাকি সব কাজ করবে।
+    echo '<script src="lang_convert.js"></script>' . "\r\n";
 ?>
 <script>
 // CKEditor Initialization
@@ -573,6 +587,42 @@ if (typeof CKEDITOR !== 'undefined') {
 
         return { show: show, hide: hide };
     })();
+
+
+    // ============================================================
+    // ★ QUICK CONVERT PLUGIN (v14) — "এক ক্লিকে ভাষা বদল" বাটন (সবুজ)।
+    // লেখা সিলেক্ট করে চাপলেই প্যানেল ছাড়া এডিটরে সরাসরি বদলে যায় —
+    // কোন দিকে বদলাবে লেখাটা দেখে নিজেই ঠিক করে (বিস্তারিত নিচের
+    // __langQuick মডিউলের কমেন্টে)।
+    // ============================================================
+    CKEDITOR.plugins.add('langquick', {
+        init: function (editor) {
+            editor.addCommand('langQuickConvert', {
+                exec: function (ed) { if (window.__langQuick) window.__langQuick(ed); }
+            });
+            editor.ui.addButton('LangQuick', {
+                label: 'এক ক্লিকে ভাষা বদল — সিলেক্ট করা লেখা সরাসরি এডিটরে বদলে যায় (বাংলিশ→বাংলা / ইংরেজি↔বাংলা অনুবাদ)',
+                command: 'langQuickConvert'
+            });
+        }
+    });
+
+    // বাটনের আইকন — কোনো ছবি ফাইল ছাড়াই CSS দিয়ে আঁকা সবুজ চৌকো, ভেতরে সাদা
+    // "A↔অ" (ভাষা বোঝাতে — বাটনের আইকন)
+    (function () {
+        if (document.getElementById('__ckLangQuickIconStyle')) return;
+        var st = document.createElement('style');
+        st.id = '__ckLangQuickIconStyle';
+        st.textContent =
+            '.cke_button__langquick .cke_button_icon{background-image:none !important;background-color:#0d9488 !important;border-radius:4px;position:relative;}' +
+            '.cke_button__langquick .cke_button_icon::after{content:"A↔অ";position:absolute;left:50%;top:50%;-webkit-transform:translate(-50%,-50%);transform:translate(-50%,-50%);color:#fff;font-size:7px;font-weight:700;line-height:1;white-space:nowrap;}';
+        (document.head || document.getElementsByTagName('head')[0]).appendChild(st);
+    })();
+
+    // ★ ভাষা-ইঞ্জিন এখন আলাদা ফাইলে (নতুন): বাংলিশ→বাংলা অভিধান + হরফ-নিয়ম,
+    // বাংলা→বাংলিশ, অনুবাদ আর কুইক-কনভার্টের পুরো কোড lang_convert.js ফাইলে
+    // গেছে — ওপরে <script src="lang_convert.js"> লাইনটা ওটা লোড করে।
+    // নতুন শব্দ/নাম যোগ করতে হলে lang_convert.js ফাইলটা বদলান, এই ফাইল নয়।
 
     // ============================================================
     // ★ VIDEO TOOLS — এমবেড করা ভিডিও সিলেক্ট করে ছোট/বড় করুন (নতুন)
@@ -1158,12 +1208,13 @@ if (typeof CKEDITOR !== 'undefined') {
         //   placeholder      -> insert named placeholder token
         //   templates        -> pre-defined content templates
         //   preview,print    -> preview & print current content
+        //   langquick       -> "one-click language convert" toolbar button (no popup panel)
         //   pastefromword    -> cleaned paste from Microsoft Word
         //   NOTE: the 'iframe' plugin is deliberately NOT loaded — its dialog round-trip rewrites every
         //   inserted <iframe>: it strips the style attribute (embeds lose their width/height -> tiny
         //   players) and adds sandbox="" (blocks the player JS, so embedded videos cannot play).
         //   Without the plugin, iframes inserted via the URL inputs stay exactly as generated.
-        extraPlugins: 'justify,colorbutton,font,emoji,uploadimage,copyformatting,codesnippet,mathjax,magicline,autogrow,tableresize,tableselection,tabletools,sourcedialog,colordialog,a11yhelp,liststyle,placeholder,templates,preview,print,pastefromword,computerupload,pdfupload,ytvideo',
+        extraPlugins: 'justify,colorbutton,font,emoji,uploadimage,copyformatting,codesnippet,mathjax,magicline,autogrow,tableresize,tableselection,tabletools,sourcedialog,colordialog,a11yhelp,liststyle,placeholder,templates,preview,print,pastefromword,computerupload,pdfupload,ytvideo,langquick',
         // ACF fully disabled: admin-trusted content must be saved exactly as inserted.
         // (CKEditor's default content filter was silently stripping style properties — width:100%,
         //  max-width, margin, border, position... — from embedded <iframe>/<div> markup, shrinking
@@ -1184,7 +1235,8 @@ if (typeof CKEDITOR !== 'undefined') {
             //   data: URI PDF খুলতে দেয় না), তাই ckeditor_upload.php NA thakle
             //   ক্লিক করলে alert-এ বলা হবে ফাইলটা কোথায় রাখতে হবে।
             // ★ YtVideo — "Insert YouTube Video" প্যানেল খোলে (লিংক + সাইজ দিয়ে ভিডিও বসানো যায়)।
-            { name: 'insert', items: ['Image','ComputerUpload','PdfUpload','YtVideo','Flash','Table','HorizontalRule','Smiley','EmojiPanel','SpecialChar','PageBreak','CodeSnippet','Mathjax','Placeholder'] },
+            // ★ LangQuick — "এক ক্লিকে ভাষা বদল": সিলেক্ট করা লেখা প্যানেল ছাড়াই সরাসরি বদলে যায় (বাংলিশ→বাংলা / ইংরেজি→বাংলা / বাংলা→ইংরেজি — দিক লেখা দেখে নিজে ঠিক হয়)।
+            { name: 'insert', items: ['Image','ComputerUpload','PdfUpload','YtVideo','LangQuick','Flash','Table','HorizontalRule','Smiley','EmojiPanel','SpecialChar','PageBreak','CodeSnippet','Mathjax','Placeholder'] },
             '/',
             { name: 'styles', items: ['Styles','Format','Font','FontSize'] },
             { name: 'colors', items: ['TextColor','BGColor','Colordialog'] },
@@ -1256,6 +1308,9 @@ if (typeof CKEDITOR !== 'undefined') {
     window.__picPopup = (function () {
         var panel = null, headEl = null, closeBtn = null, hintEl = null, widthIn = null;
         var curImg = null, curBox = null;
+        // ★ v12: বহু-ছবি সিলেক্ট স্টেট + প্যানেল টেনে সরানোর "moved" ফ্ল্যাগ
+        var multiBox = null, multiBtn = null, multiList = null, multiCountEl = null;
+        var multiOn = false, multiImgs = [], multiTouched = false, moved = false;
 
         function editRoots() { // CKEditor 4 (iframe document) এবং CKEditor 5 (div editable) — দুটোতেই কাজ করে
             var out = [];
@@ -1385,7 +1440,52 @@ if (typeof CKEDITOR !== 'undefined') {
             fullBtn.addEventListener('click', function () { setWidth('full'); });
             body.appendChild(fullBtn);
 
+            // ★ v12: বহু-ছবি সিলেক্ট টগল বাটন — তালিকা থেকে একাধিক ছবি বেছে সব টুল একসাথে চালানো যায়
+            var mSep = document.createElement('div');
+            mSep.style.cssText = 'width:1px;height:22px;background:var(--border);margin:0 2px;';
+            body.appendChild(mSep);
+            multiBtn = document.createElement('button');
+            multiBtn.type = 'button';
+            multiBtn.className = 'btn btn-sm btn-outline';
+            multiBtn.innerHTML = '<i class="fas fa-images"></i>';
+            multiBtn.title = 'বহু ছবি সিলেক্ট — তালিকা থেকে একাধিক ছবি বেছে নিলে উপরের সব টুল (align/zoom/প্রস্থ/drag) একসাথে সব বাছানো ছবিতে প্রয়োগ হবে';
+            multiBtn.addEventListener('click', toggleMulti);
+            body.appendChild(multiBtn);
+
             panel.appendChild(body);
+
+            // ★ v12: বহু-ছবি তালিকা (ছোট থাম্বনেইল + চেকবক্স) — টগল বাটনে খুলে/বন্ধ হয়
+            multiBox = document.createElement('div');
+            multiBox.style.cssText = 'display:none;border-top:1px dashed var(--border);margin:2px 4px 0;padding:8px 10px 6px;max-height:175px;overflow:auto;';
+            var mHead = document.createElement('div');
+            mHead.style.cssText = 'display:flex;align-items:center;gap:6px;margin-bottom:5px;flex-wrap:wrap;';
+            var mTitle = document.createElement('span');
+            mTitle.textContent = 'একসাথে যে ছবিগুলোতে টুল চলবে:';
+            mTitle.style.cssText = 'font-size:11px;font-weight:700;color:var(--muted);flex:1;';
+            mHead.appendChild(mTitle);
+            multiCountEl = document.createElement('span');
+            multiCountEl.style.cssText = 'font-size:11px;font-weight:700;color:var(--accent);';
+            mHead.appendChild(multiCountEl);
+            var miniBtnCss = 'background:#fff;color:var(--muted);border:1px solid var(--border);border-radius:5px;padding:2px 9px;font-size:11px;font-weight:600;cursor:pointer;';
+            var mAll = document.createElement('button');
+            mAll.type = 'button';
+            mAll.textContent = 'সব';
+            mAll.title = 'সব ছবি বাছাই';
+            mAll.style.cssText = miniBtnCss;
+            mAll.addEventListener('click', function () { setAllMulti(true); });
+            mHead.appendChild(mAll);
+            var mNone = document.createElement('button');
+            mNone.type = 'button';
+            mNone.textContent = 'বাছাই মুছুন';
+            mNone.title = 'সব বাছাই মুছে ফেলুন';
+            mNone.style.cssText = miniBtnCss;
+            mNone.addEventListener('click', function () { setAllMulti(false); });
+            mHead.appendChild(mNone);
+            multiBox.appendChild(mHead);
+            multiList = document.createElement('div');
+            multiList.style.cssText = 'display:flex;flex-direction:column;gap:2px;';
+            multiBox.appendChild(multiList);
+            panel.appendChild(multiBox);
 
             hintEl = document.createElement('div');
             hintEl.style.cssText = 'padding:0 12px 8px;font-size:11px;color:var(--muted);line-height:1.5;';
@@ -1395,40 +1495,187 @@ if (typeof CKEDITOR !== 'undefined') {
             makeDraggable();
         }
 
-        function act(key) { // পুরনো বারের মতোই একই alignImg() অ্যাকশন
-            if (typeof window.alignImg !== 'function') { setHint('সতর্কতা: alignImg() ফাংশন পাওয়া যায়নি।'); return; }
-            try { window.alignImg(key); } catch (e) {}
+        function act(key) { // পুরনো বারের মতোই একই alignImg() অ্যাকশন + ★ v12 বহু-ছবি মোড
+            if (!(multiOn && multiImgs.length)) { // একটাই ছবি সিলেক্ট করা: আগের মতোই
+                if (typeof window.alignImg !== 'function') { setHint('সতর্কতা: alignImg() ফাংশন পাওয়া যায়নি।'); return; }
+                try { window.alignImg(key); } catch (e) {}
+                setTimeout(position, 60);
+                setTimeout(position, 320);
+                return;
+            }
+            // ★ বহু-ছবি: বাছানো প্রতিটা ছবিতে একসাথে প্রয়োগ (alert ছাড়া)
+            if (typeof CKEDITOR === 'undefined' || !CKEDITOR.instances.editor1 || typeof window.__applyImgTool !== 'function') {
+                setHint('Editor লোড হয়নি — একটু পরে আবার চেষ্টা করুন।');
+                return;
+            }
+            var editor = CKEDITOR.instances.editor1;
+            var names = { left: 'বামে সারানো', center: 'মাঝে সারানো', right: 'ডানে সারানো', top: 'উপরে সারানো', middle: 'মাঝ বরাবর সারানো', bottom: 'নিচে সারানো', zoomin: 'জুম ইন', zoomout: 'জুম আউট', drag: 'ড্র্যাগ মোড', none: 'ফরম্যাটিং মুছে ফেলা' };
+            var ok = 0, total = 0;
+            multiImgs.slice().forEach(function (el) {
+                if (!el || !el.isConnected) return;
+                total++;
+                try { if (window.__applyImgTool(new CKEDITOR.dom.element(el), key, editor, true)) ok++; } catch (e) {}
+            });
+            refreshMultiList(); // সারির লেবেলে নতুন px মান দেখায়
+            outlineMulti();
+            setHint((names[key] || 'টুল') + ' — ' + ok + '/' + total + ' টি ছবিতে প্রয়োগ হয়েছে।');
             setTimeout(position, 60);
             setTimeout(position, 320);
         }
 
-        function widthTarget() { // CKEditor 5-এ রিসাইজ করা ছবির প্রস্থ figure.image বহন করে
-            if (!curImg) return null;
-            var fig = (curImg.closest) ? curImg.closest('figure.image') : null;
+        function widthTargetOf(el) { // CKEditor 5-এ রিসাইজ করা ছবির প্রস্থ figure.image বহন করে
+            if (!el) return null;
+            var fig = (el.closest) ? el.closest('figure.image') : null;
             if (fig) return fig;
-            return (curBox && curBox.tagName === 'FIGURE') ? curBox : curImg;
+            return (el === curImg && curBox && curBox.tagName === 'FIGURE') ? curBox : el;
         }
 
-        function setWidth(v) {
-            if (!curImg || !curImg.isConnected) { setHint('আগে এডিটরের ছবিতে ক্লিক করুন।'); return; }
-            var t = widthTarget();
-            if (v === 'full') { t.style.width = '100%'; t.style.height = 'auto'; }
-            else {
-                var w = parseInt(v, 10);
+        function setWidth(v) { // ★ v12: বহু-ছবি মোডে বাছানো সব ছবির প্রস্থ একসাথে সেট হয়
+            var multi = !!(multiOn && multiImgs.length);
+            var list = multi ? multiImgs.slice() : (curImg && curImg.isConnected ? [curImg] : []);
+            if (!list.length) { setHint('আগে এডিটরের ছবিতে ক্লিক করুন, বা বহু-সিলেক্টে ছবি বাছাই করুন।'); return; }
+            var w = 0;
+            if (v !== 'full') {
+                w = parseInt(v, 10);
                 if (!w || w < 20) { setHint('সঠিক প্রস্থ লিখুন (কমপক্ষে 20px)।'); return; }
-                t.style.width = w + 'px';
-                t.style.height = 'auto';
             }
-            setHint('প্রস্থ পরিবর্তিত হয়েছে।');
+            var n = 0;
+            list.forEach(function (el) {
+                if (!el || !el.isConnected) return;
+                var t = widthTargetOf(el);
+                if (!t) return;
+                if (v === 'full') { t.style.width = '100%'; t.style.height = 'auto'; }
+                else { t.style.width = w + 'px'; t.style.height = 'auto'; }
+                n++;
+            });
+            setHint('প্রস্থ পরিবর্তিত হয়েছে' + (n > 1 ? ' — ' + n + ' টি ছবিতে' : '') + '।');
+            if (multi) refreshMultiList(); // সারির লেবেলে নতুন px মান দেখায়
             setTimeout(position, 60);
             setTimeout(position, 320);
         }
 
         function applyWidth() { if (widthIn) setWidth(widthIn.value); }
 
-        function position() { // প্যানেলটি সিলেক্ট করা ছবির ঠিক পাশে রাখে
+        // ============================================================
+        // ★ v12: বহু-ছবি সিলেক্ট (নতুন) — একাধিক ছবি বেছে সব টুল একসাথে
+        // ============================================================
+        function collectEditorImgs() { // এডিটরের ভেতরের সব ছবি (CKEditor 4 iframe + CKEditor 5 editable)
+            var out = [];
+            editRoots().forEach(function (root) {
+                if (!root.querySelectorAll) return;
+                var els = root.querySelectorAll('img');
+                for (var i = 0; i < els.length; i++) {
+                    if (els[i].getAttribute('data-cke-realelement')) continue; // ফিক্টিশনাল placeholder ছবি বাদ
+                    out.push(els[i]);
+                }
+            });
+            return out;
+        }
+
+        function toggleMulti() { // বহু-সিলেক্ট মোড চালু/বন্ধ
+            multiOn = !multiOn;
+            multiBox.style.display = multiOn ? 'block' : 'none';
+            multiBtn.style.background = multiOn ? 'var(--accent)' : '';
+            multiBtn.style.color = multiOn ? '#fff' : '';
+            multiBtn.style.borderColor = multiOn ? 'var(--accent)' : '';
+            multiTouched = false;
+            if (multiOn) refreshMultiList();
+            else multiImgs = [];
+            outlineMulti();
+            updateMultiCount();
+            setHint(multiOn
+                ? 'বহু-ছবি মোড চালু — তালিকা থেকে ছবি বাছাই করুন; উপরের যেকোনো টুল/প্রস্থ তখন সব বাছানো ছবিতে একসাথে প্রয়োগ হবে।'
+                : 'বহু-ছবি মোড বন্ধ — টুল এখন শুধু সিলেক্ট করা ছবিটিতে চলবে।');
+            position(); // তালিকা খুললে/বন্ধ হলে প্যানেলের উচ্চতা বদলায়
+        }
+
+        function refreshMultiList() { // তালিকা ভরাট — আগের বাছাই যতটা সম্ভব ধরে রাখে
+            if (!multiList) return;
+            var imgs = collectEditorImgs();
+            multiImgs = multiImgs.filter(function (el) { return imgs.indexOf(el) !== -1; });
+            if (!multiTouched && !multiImgs.length && curImg && imgs.indexOf(curImg) !== -1) {
+                multiImgs = [curImg]; // প্রথমবার খুললে বর্তমান ছবিটা ডিফল্ট বাছাই থাকে
+            }
+            multiList.innerHTML = '';
+            imgs.forEach(function (el, i) {
+                var row = document.createElement('label');
+                row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:2px 3px;cursor:pointer;font-size:11px;color:var(--muted);border-radius:5px;';
+                row.addEventListener('mouseenter', function () { row.style.background = 'rgba(0,0,0,.045)'; });
+                row.addEventListener('mouseleave', function () { row.style.background = ''; });
+                var cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = multiImgs.indexOf(el) !== -1;
+                cb.style.cssText = 'margin:0;cursor:pointer;flex:none;accent-color:var(--accent);';
+                cb.addEventListener('change', function () {
+                    multiTouched = true;
+                    var idx = multiImgs.indexOf(el);
+                    if (cb.checked && idx === -1) multiImgs.push(el);
+                    if (!cb.checked && idx !== -1) multiImgs.splice(idx, 1);
+                    outlineMulti();
+                    updateMultiCount();
+                    updateHintMulti();
+                });
+                row.appendChild(cb);
+                var th = document.createElement('img');
+                th.src = el.getAttribute('src') || '';
+                th.alt = '';
+                th.style.cssText = 'width:34px;height:24px;object-fit:cover;border:1px solid var(--border);border-radius:4px;background:#fff;flex:none;';
+                row.appendChild(th);
+                var tx = document.createElement('span');
+                tx.textContent = 'ছবি ' + (i + 1) + ' (' + Math.round(el.getBoundingClientRect().width) + 'px)';
+                tx.style.cssText = 'flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+                row.appendChild(tx);
+                multiList.appendChild(row);
+            });
+            updateMultiCount();
+        }
+
+        function setAllMulti(on) { // "সব" / "বাছাই মুছুন" বাটন
+            multiTouched = true;
+            multiImgs = on ? collectEditorImgs() : [];
+            refreshMultiList();
+            outlineMulti();
+            updateHintMulti();
+        }
+
+        function updateMultiCount() {
+            if (multiCountEl) multiCountEl.textContent = multiOn ? (multiImgs.length + ' টি ছবি') : '';
+        }
+
+        function updateHintMulti() {
+            if (!multiOn) return false;
+            setHint(multiImgs.length
+                ? 'বহু-সিলেক্ট: ' + multiImgs.length + ' টি ছবি বাছানো — উপরের যেকোনো টুল বা প্রস্থ দিলে সবগুলোতে একসাথে প্রয়োগ হবে।'
+                : 'তালিকা থেকে যে ছবিগুলোতে টুল চালাতে চান সেগুলোর টিক দিন (বা "সব" চাপুন)।');
+            return true;
+        }
+
+        function outlineMulti() { // লাল আউটলাইন: এক ছবি হলে curBox-এ, বহু-মোডে সব বাছানো ছবিতে
+            clearOutlines();
+            if (multiOn && multiImgs.length) {
+                multiImgs.forEach(function (el) {
+                    if (el.__ckMoveDrag) return; // ড্র্যাগ-মোডের dashed আউটলাইন বহাল রাখি
+                    el.style.outline = '3px solid #e11d48';
+                    el.style.outlineOffset = '2px';
+                });
+                return;
+            }
+            if (curBox && curBox.isConnected && !curBox.__ckMoveDrag) {
+                curBox.style.outline = '3px solid #e11d48';
+                curBox.style.outlineOffset = '2px';
+            }
+        }
+
+        function position() { // প্যানেলটি সিলেক্ট করা ছবির ঠিক পাশে রাখে (টেনে সরানো হলে সেই জায়গাতেই থাকে)
             if (!panel || panel.style.display === 'none') return;
             if (!curBox || !curBox.isConnected) { hide(); return; }
+            var pw0 = panel.offsetWidth, ph0 = panel.offsetHeight;
+            if (moved) { // ★ v12: ইউজার নিজে টেনে সরিয়েছে — ওই জায়গাই রাখি, শুধু স্ক্রিনের ভেতরে আটকে রাখি
+                var L0 = parseInt(panel.style.left, 10) || 0, T0 = parseInt(panel.style.top, 10) || 0;
+                panel.style.left = Math.max(6, Math.min(L0, window.innerWidth - pw0 - 6)) + 'px';
+                panel.style.top = Math.max(6, Math.min(T0, window.innerHeight - ph0 - 6)) + 'px';
+                return;
+            }
             var r = elRect(curBox);
             if (!r || (r.width === 0 && r.height === 0)) { hide(); return; }
             var pw = panel.offsetWidth, ph = panel.offsetHeight;
@@ -1446,13 +1693,14 @@ if (typeof CKEDITOR !== 'undefined') {
             if (!panel) buildPanel(); // প্রথমবারেও হিন্ট দেখাতে প্যানেল আগে তৈরি হবে
             curImg = img;
             curBox = box || img;
-            clearOutlines();
-            curBox.style.outline = '3px solid #e11d48';
-            curBox.style.outlineOffset = '2px';
+            if (multiOn) refreshMultiList(); // নতুন ছবি ঢুকলে/সরলে তালিকা আপডেট
+            outlineMulti(); // লাল সিলেকশন আউটলাইন (বহু-মোডে বাছানো ছবিগুলোতে)
             if (curImg.ownerDocument) bindDoc(curImg.ownerDocument);
-            var w = Math.round(curImg.getBoundingClientRect().width);
-            var nat = img.naturalWidth ? ('আসল সাইজ: ' + img.naturalWidth + '×' + img.naturalHeight + 'px') : '';
-            setHint('ছবি সিলেক্ট হয়েছে — প্রদর্শনের প্রস্থ: ' + w + 'px' + (nat ? ' • ' + nat : '') + '। টুলে ক্লিক করুন; ছবির বাইরে ক্লিক বা Esc চাপলে প্যানেল বন্ধ হবে।');
+            if (!updateHintMulti()) {
+                var w = Math.round(curImg.getBoundingClientRect().width);
+                var nat = img.naturalWidth ? ('আসল সাইজ: ' + img.naturalWidth + '×' + img.naturalHeight + 'px') : '';
+                setHint('ছবি সিলেক্ট হয়েছে — প্রদর্শনের প্রস্থ: ' + w + 'px' + (nat ? ' • ' + nat : '') + '। টুলে ক্লিক করুন; ছবির বাইরে ক্লিক বা Esc চাপলে প্যানেল বন্ধ হবে।');
+            }
             panel.style.display = 'flex';
             position();
         }
@@ -1474,6 +1722,7 @@ if (typeof CKEDITOR !== 'undefined') {
             }
             function move(x, y) {
                 if (!dragging) return;
+                moved = true; // ★ v12: টেনে সরানোর পরে position() প্যানেলকে আর ছবির পাশে টেনে নেবে না — ইউজার যেখানে রেখেছে সেখানেই থাকবে
                 panel.style.left = (ox + x - sx) + 'px';
                 panel.style.top = (oy + y - sy) + 'px';
             }
@@ -1508,7 +1757,15 @@ if (typeof CKEDITOR !== 'undefined') {
         }, true);
         window.addEventListener('scroll', position, true);
         window.addEventListener('resize', position);
-        document.addEventListener('submit', function () { clearOutlines(); }, true);
+        document.addEventListener('submit', function () {
+            clearOutlines();
+            // ★ v12: ড্র্যাগ-মোডের চিহ্ন (cursor/outline/class) সেভ করা HTML-এ ঢুকতে দিই না
+            editRoots().forEach(function (root) {
+                if (!root.querySelectorAll) return;
+                var els = root.querySelectorAll('img.cke_draggable_img');
+                for (var i = 0; i < els.length; i++) window.__ckDisableMoveDrag(els[i]);
+            });
+        }, true);
 
         return { show: showFor, hide: hide, act: act, position: position };
     })();
@@ -1734,6 +1991,212 @@ function __findParentBlock(img) {
     return null;
 }
 
+// ========================================== ★ v12: আসল DRAG & DROP (নতুন) ==========================================
+// Picture Tools-এর "Drag Mode" এখন সত্যিই ছবি সরায়। আগে native HTML5 drag&drop-এর ওপর ভরসা ছিল —
+// CKEditor নিজেই ড্রপ-ইভেন্ট আটকে নেওয়ায় / ছবি widget হয়ে যাওয়ায় / টাচস্ক্রিনে সেটা প্রায়ই কাজ করত না।
+// এখন নিজের pointer-follow ড্র্যাগ: ছবিতে মাউস (বা আঙুল) চেপে ধরে টানলে ছোট একটা ghost ছবি কার্সরের
+// সাথে চলে, ছেড়ে দিলে caretRangeFromPoint দিয়ে ড্রপ-পয়েন্ট বের করে ছবিটা (figure হলে পুরো figure)
+// ওই জায়গায় বসে যায়, পুরনো খালি জায়গাটা পরিষ্কার হয়। mouse + touch দুটোতেই চলে; editor document
+// বদলে গেলে ১.৫-সেকেন্ডের self-heal টাইমার আবার বেঁধে দেয়।
+// ====================================================================================================================
+window.__ckDragSeq = 0;
+window.__ckDragCur = 0;
+window.__ckEnableMoveDrag = function (imgEl) {
+    if (!imgEl || imgEl.__ckMoveDrag) return;
+    imgEl.__ckMoveDrag = true;
+    imgEl.classList.add('cke_draggable_img');
+    imgEl.style.cursor = 'move';
+    imgEl.style.outline = '2px dashed #C41E3A';
+    imgEl.style.outlineOffset = '1px';
+    if (imgEl.ownerDocument) window.__ckBindMoveDrag(imgEl.ownerDocument);
+};
+window.__ckDisableMoveDrag = function (imgEl) {
+    if (!imgEl) return;
+    imgEl.__ckMoveDrag = false;
+    imgEl.classList.remove('cke_draggable_img');
+    imgEl.style.cursor = '';
+    imgEl.style.outline = '';
+    imgEl.style.outlineOffset = '';
+};
+// editor document-এ ড্র্যাগের mousedown/touchstart ধরে (একটা doc-এ একবারই বাঁধে)
+window.__ckBindMoveDrag = function (doc) {
+    if (!doc || !doc.addEventListener || doc.__ckMoveDragBound) return;
+    doc.__ckMoveDragBound = 1;
+    function trySelectImg(t) { // মাউসডাউন আটকানোয় CKEditor-এর সিলেকশন স্কিপ হতে পারে — নিজেই ছবিটা সিলেক্ট করে দিই, যাতে Picture Tools প্যানেল এই ছবিতেই থাকে
+        try {
+            var ed = CKEDITOR.instances.editor1;
+            if (ed && ed.getSelection) {
+                var ck = new CKEDITOR.dom.element(t);
+                ed.getSelection().selectElement(ck);
+                window.__selectedImg = ck;
+                ed.fire('selectionChange');
+            }
+        } catch (e) {}
+    }
+    doc.addEventListener('mousedown', function (e) {
+        var t = e.target;
+        if (!(t && t.tagName === 'IMG' && t.__ckMoveDrag)) return;
+        e.preventDefault();
+        e.stopPropagation(); // CKEditor-এর নিজের mousedown মেশিনারি বাদ — ড্র্যাগ নিজের হাতে নিই
+        trySelectImg(t);
+        window.__ckStartPointerDrag(doc, t, e);
+    }, true);
+    doc.addEventListener('touchstart', function (e) {
+        var t = e.target;
+        if (!(t && t.tagName === 'IMG' && t.__ckMoveDrag)) return;
+        if (!e.touches || !e.touches.length) return;
+        e.preventDefault();
+        e.stopPropagation();
+        window.__ckStartPointerDrag(doc, t, e.touches[0]);
+    }, { capture: true, passive: false });
+};
+// কোনটা সরবে: image2 widget হলে পুরো figure (caption সহ), নাহলে ছবিটা নিজে
+function __ckMoverOf(img) {
+    try {
+        var fig = img.closest ? img.closest('figure.image') : null;
+        if (fig) return fig;
+    } catch (e) {}
+    return img;
+}
+// (x, y) পয়েন্টের caret range — Chrome/Edge: caretRangeFromPoint, Firefox: caretPositionFromPoint
+function __ckCaretRangeAt(doc, x, y) {
+    try {
+        if (doc.caretRangeFromPoint) return doc.caretRangeFromPoint(x, y);
+        if (doc.caretPositionFromPoint) {
+            var pos = doc.caretPositionFromPoint(x, y);
+            if (pos) {
+                var r = doc.createRange();
+                r.setStart(pos.offsetNode, pos.offset);
+                return r;
+            }
+        }
+    } catch (e) {}
+    return null;
+}
+// ড্র্যাগ শুরু: টানলে ghost ছবি কার্সরের সাথে চলে; ছেড়ে দিলে __ckDropAt ছবি বসায়
+window.__ckStartPointerDrag = function (doc, img, pt) {
+    var topDoc = window.document;
+    var mover = __ckMoverOf(img);
+    var sx = pt.clientX, sy = pt.clientY;
+    var active = true, movedPx = false, ghost = null;
+    var oldParent = mover.parentNode;
+    var myId = ++window.__ckDragSeq;
+    window.__ckDragCur = myId;
+
+    function unbind() {
+        doc.removeEventListener('mousemove', onMove, true);
+        doc.removeEventListener('mouseup', onUp, true);
+        doc.removeEventListener('touchmove', onMove, true);
+        doc.removeEventListener('touchend', onUp, true);
+        doc.removeEventListener('touchcancel', onCancel, true);
+        topDoc.removeEventListener('mouseup', onCancel, true);
+        doc.removeEventListener('mousedown', forceCancel, true);
+    }
+    function finish() {
+        unbind();
+        window.__ckDragCur = 0;
+        img.style.opacity = '';
+        if (ghost && ghost.parentNode) ghost.parentNode.removeChild(ghost);
+    }
+    function onMove(e) {
+        if (!active) return;
+        var p = (e.touches && e.touches[0]) ? e.touches[0] : e;
+        var dx = p.clientX - sx, dy = p.clientY - sy;
+        if (!movedPx) {
+            if (dx * dx + dy * dy < 25) return; // ৫px-এর কম নড়াচড়া = ক্লিক, ড্র্যাগ নয়
+            movedPx = true;
+            img.style.opacity = '0.55';
+            ghost = doc.createElement('img');
+            ghost.src = img.getAttribute('src') || '';
+            ghost.alt = '';
+            ghost.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;width:96px;height:auto;max-height:72px;opacity:.9;border:2px dashed #C41E3A;border-radius:5px;background:#fff;box-shadow:0 8px 20px rgba(0,0,0,.35);left:-9999px;top:-9999px;';
+            doc.body.appendChild(ghost);
+        }
+        e.preventDefault(); // টানার সময় টেক্সট-সিলেকশন / পেজ-স্ক্রল বন্ধ
+        if (ghost) {
+            ghost.style.left = Math.max(2, p.clientX + 10) + 'px';
+            ghost.style.top = Math.max(2, p.clientY + 12) + 'px';
+        }
+    }
+    function onUp(e) {
+        if (!active) return;
+        active = false;
+        var p = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0] : e;
+        var didMove = movedPx;
+        finish();
+        if (!didMove) return; // শুধু ক্লিক ছিল — কিছু বদলায় না (ড্র্যাগ-মোড চালুই থাকে)
+        try { window.__ckDropAt(doc, img, mover, p.clientX, p.clientY, oldParent); } catch (err) {}
+    }
+    function onCancel() { // এডিটরের/স্ক্রিনের বাইরে ছেড়ে দিলে — কিছুই বদলায় না, শুধু পরিষ্কার
+        if (!active) return;
+        active = false;
+        finish();
+    }
+    function forceCancel() { // mouseup মিস হয়ে ড্র্যাগ আটকে থাকলে পরের mousedown-এ ছেড়ে দিই
+        if (window.__ckDragCur === myId) { active = false; finish(); }
+    }
+
+    doc.addEventListener('mousemove', onMove, true);
+    doc.addEventListener('mouseup', onUp, true);
+    doc.addEventListener('touchmove', onMove, { capture: true, passive: false });
+    doc.addEventListener('touchend', onUp, { capture: true, passive: false });
+    doc.addEventListener('touchcancel', onCancel, { capture: true, passive: false });
+    topDoc.addEventListener('mouseup', onCancel, true);
+    doc.addEventListener('mousedown', forceCancel, true);
+};
+// ড্রপ: caret বের করে ওই জায়গায় ছবি/figure বসায়, খালি হয়ে যাওয়া পুরনো parent মুছে ফেলে,
+// CKEditor সিলেকশন + Picture Tools প্যানেল নতুন জায়গায় টানটান করে দেয়
+window.__ckDropAt = function (doc, img, mover, x, y, oldParent) {
+    var win = doc.defaultView;
+    if (x < 0 || y < 0 || x > win.innerWidth || y > win.innerHeight) return; // এডিটরের ভিউপোর্টের বাইরে — বাতিল
+    var range = __ckCaretRangeAt(doc, x, y);
+    if (!range) return;
+    // ড্র্যাগ করা জিনিসের ভেতরে/গায়ে ড্রপ হলে বাতিল
+    var cont = range.startContainer;
+    var node = (cont && cont.nodeType === 1) ? cont : (cont ? cont.parentNode : null);
+    while (node) {
+        if (node === mover || node === img) return;
+        node = node.parentNode;
+    }
+    var sc = range.startContainer;
+    var scEl = (sc && sc.nodeType === 1) ? sc : (sc ? sc.parentNode : null);
+    if (!scEl || !doc.body.contains(scEl)) return; // body-র বাইরে — বাতিল
+    // ভিডিও/ইনস্টাগ্রাম এমবেডের ওপর (ওভারলে ঢাকা থাকে) ড্রপ হলে — এমবেডের আগে বসাই
+    var badHost = null, anc = scEl;
+    while (anc && anc !== doc.body) {
+        var acls = ' ' + String(anc.className || '') + ' ';
+        if (acls.indexOf(' __vt-catch ') !== -1 || anc.getAttribute('data-yt-video') || anc.getAttribute('data-ig-wrap')) { badHost = anc; break; }
+        anc = anc.parentNode;
+    }
+    try {
+        if (badHost) {
+            var top = badHost;
+            while (top.parentNode && top.parentNode !== doc.body) top = top.parentNode;
+            top.parentNode.insertBefore(mover, top);
+        } else {
+            range.insertNode(mover);
+        }
+        // ছবি সরে গিয়ে খালি হয়ে যাওয়া block/লিংক জমে যায় না — খালি হলে মুছে দিই
+        if (oldParent && oldParent.nodeType === 1 && oldParent !== doc.body && !oldParent.childNodes.length &&
+            /^(p|div|figure|blockquote|a|h[1-6]|li)$/i.test(oldParent.nodeName) && oldParent.parentNode) {
+            oldParent.parentNode.removeChild(oldParent);
+        }
+    } catch (e) { return; }
+    // CKEditor-কে জানাই + Picture Tools প্যানেল নতুন জায়গায় বসাই
+    try {
+        var editor = CKEDITOR.instances.editor1;
+        if (editor && editor.getSelection) {
+            var ckImg = new CKEDITOR.dom.element(img);
+            editor.getSelection().selectElement(ckImg);
+            window.__selectedImg = ckImg;
+            editor.fire('selectionChange');
+        }
+    } catch (e) {}
+    if (window.__picPopup && img.isConnected) {
+        try { window.__picPopup.show(img, __ckMoverOf(img)); } catch (e) {}
+    }
+};
+
 // ★ Function to manipulate selected image inside CKEditor (FIXED v11)
 function alignImg(type) {
     if (typeof CKEDITOR === 'undefined' || !CKEDITOR.instances.editor1) {
@@ -1766,6 +2229,13 @@ function alignImg(type) {
 
     editor.focus();
 
+    // ★ v12: আসল কাজ __applyImgTool()-এ চলে গেছে — Picture Tools-এর বহু-ছবি মোডও সেটাই ব্যবহার করে।
+    __applyImgTool(img, type, editor, false);
+}
+
+// ★ v12: একটা নির্দিষ্ট ছবিতে টুল প্রয়োগ করে (alignImg-এর আসল কাজ এখানে)।
+// quiet = true হলে alert/সিলেকশন-আপডেট বাদ দেয় — Picture Tools-এর বহু-ছবি মোড এভাবে ডাকে।
+function __applyImgTool(img, type, editor, quiet) {
     try {
         // ★ v11 CENTER: parent block এ text-align:center set করি
         if (type === 'center') {
@@ -1880,44 +2350,40 @@ function alignImg(type) {
                 img.removeAttribute('height');
             }
         }
-        // ★ DRAG MODE: True toggle
+        // ★ v12 DRAG MODE: এখন সত্যিই ছবি সরায় — নিজের pointer-drag মেশিনারি (নেটিভ HTML5 DnD-র ওপর ভরসা নেই, যেটা CKEditor আটকে দিত)
         else if (type === 'drag') {
-            var isCurrentlyDraggable = img.getAttribute('draggable') === 'true';
-            if (isCurrentlyDraggable) {
-                img.removeAttribute('draggable');
-                img.removeStyle('outline');
-                img.removeStyle('cursor');
-                img.removeClass('cke_draggable_img');
-                try { editor.getSelection().selectElement(img); } catch (e) {}
-                alert('✓ Drag mode DISABLED');
+            var nativeEl = img.$;
+            if (!nativeEl || !nativeEl.isConnected) return false;
+            if (nativeEl.__ckMoveDrag) {
+                window.__ckDisableMoveDrag(nativeEl);
+                if (!quiet) {
+                    try { editor.getSelection().selectElement(img); } catch (e) {}
+                    alert('✓ Drag mode DISABLED');
+                }
             } else {
-                editor.getSelection().selectElement(img);
-                img.setAttribute('draggable', 'true');
-                img.setStyle('outline', '2px dashed #C41E3A');
-                img.setStyle('cursor', 'move');
-                img.addClass('cke_draggable_img');
-                img.on('dragstart', function(ev) {
-                    try {
-                        if (ev.data && ev.data.$ && ev.data.$.dataTransfer) {
-                            ev.data.$.dataTransfer.setData('text/html', img.getOuterHtml());
-                            ev.data.$.dataTransfer.effectAllowed = 'move';
-                        }
-                    } catch (e) {}
-                });
-                alert('✓ Drag mode ENABLED!\n\nছবির উপর মাউসের বাম বোতাম চেপে ধরে রেখে যেকোনো জায়গায় নিয়ে যান।\nআবার Drag বাটনে চাপলে disable হবে।');
+                if (!quiet) { try { editor.getSelection().selectElement(img); } catch (e) {} }
+                window.__ckEnableMoveDrag(nativeEl);
+                if (!quiet) {
+                    alert('✓ Drag mode ENABLED!\n\nছবির ওপর মাউসের বাম বোতাম (বা আঙুল) চেপে ধরে টেনে যেকোনো জায়গায় ছেড়ে দিন — ছবিটা ওই জায়গায় সরে যাবে।\nআবার Drag বাটনে চাপলে disable হবে।');
+                }
             }
+            return true;
         }
         else {
-            return;
+            return false;
         }
 
-        try {
-            editor.getSelection().selectElement(img);
-        } catch (e) {}
-        window.__selectedImg = img;
-        try { editor.fire('selectionChange'); } catch (e) {}
+        if (!quiet) {
+            try {
+                editor.getSelection().selectElement(img);
+            } catch (e) {}
+            window.__selectedImg = img;
+            try { editor.fire('selectionChange'); } catch (e) {}
+        }
+        return true;
     } catch (err) {
-        alert('Picture tool failed: ' + (err && err.message ? err.message : 'unknown error'));
+        if (!quiet) alert('Picture tool failed: ' + (err && err.message ? err.message : 'unknown error'));
+        return false;
     }
 }
 
@@ -2302,11 +2768,12 @@ if (typeof CKEDITOR !== 'undefined') {
             window.__igRepairDoc(__igDoc); window.__igFitDoc(__igDoc); window.__igScaleAll(__igDoc);
             window.__igPanelBind(__igDoc); window.__igPanelMaybeShow(__igDoc); window.__igPanelRefreshList(__igDoc);
             if (window.__vtPopup) { try { window.__vtPopup.bind(__igDoc); } catch (x) {} } // ★ Video Tools (ভিডিও ছোট/বড়)
+            if (window.__ckBindMoveDrag) { try { window.__ckBindMoveDrag(__igDoc); } catch (x) {} } // ★ v12 ড্র্যাগ-মোড সেলফ-হিল
             ev.editor.on('doubleclick', function(e) { try { window.__igPanelFromNode(ev.editor.document.$, e.data.getTarget().$); } catch (x) {} });
             ev.editor.on('afterInsertHtml', function() { try { var d2 = ev.editor.document.$; window.__igRepairDoc(d2); window.__igScaleAll(d2); window.__igPanelMaybeShow(d2); window.__igPanelRefreshList(d2); if (window.__vtPopup) { try { window.__vtPopup.bind(d2); } catch (x) {} } } catch (x) {} });
         } catch (e) {}
     });
-    try { var __igEd = CKEDITOR.instances.editor1; if (__igEd) { __igEd.on('contentDom', function() { try { var __igDoc = __igEd.document.$; if (window.__applyDefaultFont) window.__applyDefaultFont(__igEd); if (window.__forceDefaultFontCombo) window.__forceDefaultFontCombo(__igEd); window.__igRepairDoc(__igDoc); window.__igFitDoc(__igDoc); window.__igScaleAll(__igDoc); window.__igPanelBind(__igDoc); window.__igPanelMaybeShow(__igDoc); window.__igPanelRefreshList(__igDoc); if (window.__vtPopup) { try { window.__vtPopup.bind(__igDoc); } catch (x) {} } } catch (e) {} }); } } catch (e) {}
+    try { var __igEd = CKEDITOR.instances.editor1; if (__igEd) { __igEd.on('contentDom', function() { try { var __igDoc = __igEd.document.$; if (window.__applyDefaultFont) window.__applyDefaultFont(__igEd); if (window.__forceDefaultFontCombo) window.__forceDefaultFontCombo(__igEd); window.__igRepairDoc(__igDoc); window.__igFitDoc(__igDoc); window.__igScaleAll(__igDoc); window.__igPanelBind(__igDoc); window.__igPanelMaybeShow(__igDoc); window.__igPanelRefreshList(__igDoc); if (window.__vtPopup) { try { window.__vtPopup.bind(__igDoc); } catch (x) {} } if (window.__ckBindMoveDrag) { try { window.__ckBindMoveDrag(__igDoc); } catch (x) {} } } catch (e) {} }); } } catch (e) {}
     // Self-healing watch: CKEditor may swap the editing document object (setData round-trips,
     // source-mode toggles) WITHOUT firing contentDom — the panel listeners bound at startup
     // would then be dead. Every 1.5s, if the current doc is not bound yet, re-run repair +
@@ -2320,6 +2787,7 @@ if (typeof CKEDITOR !== 'undefined') {
             if (window.__forceDefaultFontCombo) window.__forceDefaultFontCombo(ed); // ★ toolbar label self-heal
             window.__igPanelHookElements(d);
             if (window.__vtPopup) { try { window.__vtPopup.bind(d); } catch (x) {} } // ★ Video Tools self-heal
+            if (window.__ckBindMoveDrag) { try { window.__ckBindMoveDrag(d); } catch (x) {} } // ★ v12 ড্র্যাগ-মোড সেলফ-হিল
             if (d.__igPanelBound) return;
             window.__igRepairDoc(d); window.__igFitDoc(d); window.__igScaleAll(d);
             window.__igPanelBind(d); window.__igPanelMaybeShow(d); window.__igPanelRefreshList(d);

@@ -2788,13 +2788,30 @@ a{color:inherit;text-decoration:none}img{max-width:100%;display:block}
 .single-wrap .cb{display:inline-block;background:var(--red);color:#fff;padding:3px 12px;border-radius:3px;font-size:12px;font-weight:700;margin-bottom:10px;text-decoration:none}
 .single-wrap h1{font-family:'Noto Serif Bengali',serif;font-size:24px;font-weight:900;line-height:1.35}
 .single-meta{display:flex;gap:16px;color:var(--muted);font-size:13px;margin-top:8px;padding-bottom:10px;border-bottom:2px solid var(--border);flex-wrap:wrap}
-.single-img{margin:14px 0;border-radius:4px;overflow:hidden}
-.single-img img{width:100%;border-radius:4px}
+/* ★ v7.37 FIX (নতুন লাল মার্ক অনুযায়ী): মূল ছবি ঠিক লাল দাগ পর্যন্ত প্রস্থ নেবে —
+   লেখার কলামের 91.5% (দুপাশে ~4.25% করে সমান ফাঁক, মাঝখানে সেন্টারড)।
+   আপনার 956px কলামে ছবি ~875px হবে — লাল দাগের (x≈42..917) হুবহু মিল।
+   আগের v7.36-এর 82% ফাঁক বেশি বড় ছিল; এখন লাল মার্ক অনুযায়ী ঠিক করা হলো।
+   (portrait ছবির উচ্চতা-ক্যাপ পরে v7.38-এ লাল মার্ক অনুযায়ী আপডেট হয়েছে — নিচে দেখুন)। */
+.single-img{margin:14px auto;border-radius:4px;overflow:hidden;width:91.5%}
+/* ★ v7.38 FIX (নতুন লাল মার্ক — উচ্চতা): মূল ছবির height এখন লাল দাগ পর্যন্ত নামবে।
+   নতুন লাল box ছবির ওপর থেকে ~90% নিচে পর্যন্ত টানা
+   (একদম নিচের ফাঁকা রাস্তার অংশটুকু বাদ)।
+   আপনার 875px প্রশস্ত ছবিতে লাল দাগ পড়ে ছবির শীর্ষ থেকে
+   ~684px-এ, তাই max-height: 480px → 684px করা হলো।
+   object-position: center → center top — আগে মাঝখান থেকে ক্রপ হতো
+   (ওপরের আকাশ ও নিচের রাস্তা দুটোই কাটা পড়ত),
+   এখন ছবির একদম ওপর থেকে দেখাবে আর লাল দাগ পর্যন্তই নামবে।
+   Landscape/চওড়া ছবি 684px-এর কম হলে ক্রপই হবে না — পুরোটাই দেখাবে। */
+.single-img img{width:100%;height:auto;max-height:684px;object-fit:cover;object-position:center top;border-radius:4px;display:block}
 .single-content{font-size:16px;line-height:1.9;color:#333}
 .single-content p{margin-bottom:14px}
 .single-content h2,.single-content h3,.single-content h4{font-family:'Noto Serif Bengali',serif;margin:20px 0 10px;color:#1a1a1a}
+/* ★ v7.33: আর্টিকেলের ভেতরের ছবি একটু wide — 80% প্রস্থ, 420px উচ্চতা ক্যাপ */
 .single-content img {
     max-width: 80%;
+    max-height: 420px;
+    width: auto;
     height: auto;
     border-radius: 8px;
     margin: 20px auto;
@@ -3056,6 +3073,9 @@ body { top: 0 !important; }
     .rel-grid{grid-template-columns:1fr}
     .single-wrap{padding:16px}
     .single-wrap h1{font-size:20px}
+    /* ★ v7.38: মোবাইলে লাল-দাগ অনুপাতে height ক্যাপ (ছবির প্রস্থের ~78%) — 70vw। আগের ফিক্সড 320px ক্যাপ বড় স্ক্রিনে ছবির বেশি অংশ কেটে ফেলত; এখন লাল দাগের ~90% পর্যন্ত স্কেল হয়ে দেখায় */
+    .single-img img{max-height:70vw}
+    .single-content img{max-width:100%;max-height:300px}
 }
 @media(max-width:480px){
     .kol-header{padding-top:15px}
@@ -3633,6 +3653,38 @@ foreach ($__snSubs as $__snSb): if (empty($__snSb['name'])) continue; if (isset(
     },
     $content
 );
+
+ // ★ v7.32 IMAGE SIZE FIX: content-এর <img> ট্যাগ থেকে inline width/height ও
+ //   style-এর সাইজ-প্রপার্টি সরিয়ে দেওয়া হচ্ছে — এডিটরে পেস্ট করা বিশাল ছবি
+ //   অন্যথায় CSS-এর max-width/max-height সীমা override করে পুরো পর্দা দখল করত।
+ $content = preg_replace_callback('/<img\b[^>]*>/i', function($m) {
+     $tag = $m[0];
+     // (১) width=".."/height=".." অ্যাট্রিবিউট সরাই — কোটেড ভ্যালুর ভেতরের width=.. রক্ষা পাবে
+     $tag = preg_replace_callback(
+         '/("[^"]*"|\'[^\']*\')|((?<![-\w])(?:width|height)\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+))/i',
+         function($mm) { return $mm[1]; },
+         $tag
+     );
+     // (২) style="width:800px;height:600px" — শুধু সাইজ-প্রপার্টি সরাই, বাকি style থাকবে
+     //     ([\"\']) কোট-অক্ষর ধরে রাখে, \2 ব্যাকরেফারেন্স একই কোট বন্ধ করে — দুই ধরনের কোটই কাজ করে
+     $tag = preg_replace_callback(
+         '/((?<![-\w])style\s*=\s*)(["\'])((?:(?!\2).)*)\2/i',
+         function($s) {
+             $clean = preg_replace('/(?:^|;)\s*(?:width|height|min-width|min-height|max-width|max-height)\s*:[^;]*/i', '', $s[3]);
+             $clean = trim($clean, " ;");
+             if ($clean === '') return '';   // খালি হলে style অ্যাট্রিবিউটই সরে যাবে
+             return $s[1] . $s[2] . $clean . $s[2];
+         },
+         $tag
+     );
+     // (৩) সরে যাওয়া অ্যাট্রিবিউটের ফাঁকা স্পেস গুছিয়ে দিই (কোটেড ভ্যালু অপরিবর্তিত থাকবে)
+     $tag = preg_replace_callback(
+         '/("[^"]*"|\'[^\']*\')|\s{2,}/',
+         function($mm) { return $mm[1] !== '' ? $mm[1] : ' '; },
+         $tag
+     );
+     return $tag;
+ }, $content);
 
  $paragraphs = preg_split('/(<\/p>)/', $content, -1, PREG_SPLIT_DELIM_CAPTURE);
  $out = ''; $paraCount = 0;

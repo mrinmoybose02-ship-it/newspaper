@@ -3,6 +3,10 @@ date_default_timezone_set('Asia/Kolkata');
 
 // 1. Calendar File ti Include Korlam
 require_once __DIR__ . '/bengali_calendar.php';
+// ★ NSE India — Live Market (Separated Module): NSE-র পুরো কোড এখন nse_market.php ফাইলে।
+//   এই constant-টা মার্কার — nse_market.php সরাসরি ব্রাউজারে খুললে সে ভেতর থেকেই 403 দেখিয়ে
+//   বন্ধ হয়ে যায়; চলে শুধু নিচের লিংক দিয়ে (api_nse_data handler + nse_market_page())।
+if (!defined('ADMIN_DASHBOARD')) define('ADMIN_DASHBOARD', true);
 
 // 2. Data Collection
  $todayBengali = BengaliCalendar::toBengaliDate();
@@ -1154,50 +1158,13 @@ if ($section === "api_fetch_news_image") {
     exit;
 }
 
-if ($section === "api_nse_data") {
-    header('Content-Type: application/json; charset=utf-8'); @session_write_close();
-    $cd = __DIR__ . '/../cache'; if (!is_dir($cd)) @mkdir($cd, 0755, true);
-    $cf = $cd . '/nse_market.json'; $ck = $cd . '/nse_cookies.txt';
-    $ct = 5;
-    if (file_exists($cf) && (time() - filemtime($cf)) < $ct) { $c = json_decode(file_get_contents($cf), true); if ($c) { $c['_source'] = 'cache'; echo json_encode($c); exit; } }
-    $data = ['indices' => [], 'gainers' => [], 'losers' => [], 'watchlist' => [], 'market_status' => 'closed', 'last_updated' => '', 'error' => ''];
-    $ti = ['NIFTY 50', 'NIFTY BANK', 'NIFTY IT', 'NIFTY PHARMA', 'NIFTY NEXT 50', 'NIFTY MIDCAP 50', 'NIFTY AUTO', 'NIFTY METAL', 'NIFTY FMCG', 'NIFTY MEDIA', 'NIFTY REALTY', 'NIFTY ENERGY', 'NIFTY FIN SERVICE', 'NIFTY PSU BANK'];
-    $ws = ['RELIANCE', 'TCS', 'INFY', 'HDFCBANK', 'ICICIBANK', 'HINDUNILVR', 'ITC', 'SBIN', 'BHARTIARTL', 'KOTAKBANK', 'LT', 'AXISBANK', 'BAJFINANCE', 'ASIANPAINT', 'MARUTI', 'TATAMOTORS', 'WIPRO', 'HCLTECH', 'SUNPHARMA', 'TITAN', 'ULTRACEMCO', 'NESTLEIND', 'POWERGRID', 'NTPC', 'ONGC', 'ADANIENT', 'ADANIPORTS', 'COALINDIA', 'JSWSTEEL', 'TATASTEEL'];
-    $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-    if (!function_exists('nse_curl')) { function nse_curl($url, $ck, $ua, $headers = []) { $ch = curl_init($url); curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_COOKIEFILE => $ck, CURLOPT_COOKIEJAR => $ck, CURLOPT_USERAGENT => $ua, CURLOPT_SSL_VERIFYPEER => false, CURLOPT_SSL_VERIFYHOST => false, CURLOPT_TIMEOUT => 15, CURLOPT_FOLLOWLOCATION => true, CURLOPT_HEADER => false, CURLOPT_ENCODING => "", CURLOPT_HTTPHEADER => $headers]); $res = @curl_exec($ch); curl_close($ch); return $res; } }
-    nse_curl('https://www.nseindia.com', $ck, $ua, ['Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8', 'Accept-Language: en-US,en;q=0.5', 'Connection: keep-alive']);
-    usleep(1000000);
-    $api_headers = ['Accept: application/json, text/plain, */*', 'Accept-Language: en-US,en;q=0.9', 'Referer: https://www.nseindia.com/market-data/live-equity-market', 'X-Requested-With: XMLHttpRequest', 'Connection: keep-alive'];
-    $ir = nse_curl('https://www.nseindia.com/api/allIndices', $ck, $ua, $api_headers);
-    if ($ir) { $ij = json_decode($ir, true); if (isset($ij['data']) && is_array($ij['data'])) { foreach ($ij['data'] as $it) { $n = $it['indexSymbol'] ?? $it['name'] ?? ''; if (in_array($n, $ti) || in_array($it['name'] ?? '', $ti)) { $l = floatval($it['last'] ?? 0); $p = floatval($it['previousClose'] ?? 0); $c = isset($it['change']) ? floatval($it['change']) : round($l - $p, 2); $cp = isset($it['percentChange']) ? floatval($it['percentChange']) : ($p > 0 ? round(($c / $p) * 100, 2) : 0); $data['indices'][] = ['symbol' => $n, 'name' => $it['name'] ?? $n, 'last' => $l, 'change' => $c, 'changePercent' => $cp, 'high' => floatval($it['high'] ?? 0), 'low' => floatval($it['low'] ?? 0), 'open' => floatval($it['open'] ?? 0), 'previousClose' => $p]; } } } }
-    usleep(500000);
-    $sr = nse_curl('https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050', $ck, $ua, $api_headers);
-    $as = [];
-    if ($sr) { $sj = json_decode($sr, true); if (isset($sj['data']) && is_array($sj['data'])) { foreach ($sj['data'] as $s) { if (!isset($s['companyName']) || empty($s['companyName']) || $s['symbol'] === 'NIFTY 50' || $s['symbol'] === 'NIFTY BANK') continue; $l = floatval($s['lastPrice'] ?? 0); $p = floatval($s['previousClose'] ?? 0); $c = isset($s['change']) ? floatval($s['change']) : round($l - $p, 2); $cp = isset($s['pChange']) ? floatval($s['pChange']) : ($p > 0 ? round(($c / $p) * 100, 2) : 0); $as[] = ['symbol' => $s['symbol'] ?? '', 'name' => $s['companyName'] ?? '', 'last' => $l, 'change' => $c, 'changePercent' => $cp, 'high' => floatval($s['dayHigh'] ?? 0), 'low' => floatval($s['dayLow'] ?? 0), 'open' => floatval($s['open'] ?? 0), 'previousClose' => $p, 'volume' => intval($s['totalTradedVolume'] ?? 0), 'value' => round(floatval($s['totalTradedValue'] ?? 0) / 10000000, 2)]; } usort($as, function ($a, $b) { return $b['changePercent'] <=> $a['changePercent']; }); $data['gainers'] = array_slice($as, 0, 10); $data['losers'] = array_slice(array_reverse($as), 0, 10); } }
-    foreach ($ws as $sym) { $fd = null; foreach ($as as $st) { if ($st['symbol'] === $sym) { $fd = $st; break; } } if ($fd) { $data['watchlist'][] = $fd; continue; } usleep(200000); $qr = nse_curl('https://www.nseindia.com/api/quote-equity?symbol=' . urlencode($sym), $ck, $ua, $api_headers); if ($qr) { $qj = json_decode($qr, true); if (isset($qj['priceInfo'])) { $pi = $qj['priceInfo']; $l = floatval($pi['lastPrice'] ?? 0); $p = floatval($pi['previousClose'] ?? 0); $c = isset($pi['change']) ? floatval($pi['change']) : round($l - $p, 2); $cp = isset($pi['pChange']) ? floatval($pi['pChange']) : ($p > 0 ? round(($c / $p) * 100, 2) : 0); $data['watchlist'][] = ['symbol' => $sym, 'name' => $qj['info']['companyName'] ?? $sym, 'last' => $l, 'change' => $c, 'changePercent' => $cp, 'high' => floatval($pi['intraDayHighLow']['max'] ?? 0), 'low' => floatval($pi['intraDayHighLow']['min'] ?? 0), 'open' => floatval($pi['open'] ?? 0), 'previousClose' => $p, 'volume' => intval($pi['totalTradedVolume'] ?? 0), 'value' => 0]; } } }
-    if (empty($as) && !empty($data['watchlist'])) { $tempAs = $data['watchlist']; usort($tempAs, function ($a, $b) { return $b['changePercent'] <=> $a['changePercent']; }); $data['gainers'] = array_slice($tempAs, 0, 10); $data['losers'] = array_slice(array_reverse($tempAs), 0, 10); }
-    
-    $nw = new DateTime('now', new DateTimeZone('Asia/Kolkata')); 
-    $h = (int)$nw->format('G'); $mi = (int)$nw->format('i'); $d = (int)$nw->format('N'); $tv = $h * 60 + $mi;
-    
-    $nseHolidays = [
-        '2024-01-26', '2024-03-08', '2024-03-25', '2024-03-29', '2024-04-11', '2024-04-17', '2024-05-01', '2024-05-20', '2024-06-17', '2024-08-15', '2024-10-02', '2024-11-01', '2024-11-15', '2024-12-25',
-        '2025-02-26', '2025-03-14', '2025-03-31', '2025-04-10', '2025-04-14', '2025-04-18', '2025-05-01', '2025-08-15', '2025-08-27', '2025-10-02', '2025-10-21', '2025-10-31', '2025-11-05', '2025-11-26', '2025-12-25',
-        '2026-01-26', '2026-02-15', '2026-03-04', '2026-03-20', '2026-03-30', '2026-04-02', '2026-04-03', '2026-05-01', '2026-09-14', '2026-09-21', '2026-10-02', '2026-10-10', '2026-10-29', '2026-11-04', '2026-11-15', '2026-12-25',
-        '2027-01-26', '2027-02-04', '2027-03-24', '2027-03-30', '2027-04-01', '2027-04-23', '2027-04-26', '2027-05-01', '2027-09-04', '2027-10-02', '2027-10-19', '2027-10-25', '2027-11-07', '2027-11-12', '2027-12-25',
-        '2028-01-26', '2028-02-22', '2028-03-12', '2028-03-30', '2028-04-08', '2028-04-14', '2028-05-01', '2028-08-15', '2028-09-22', '2028-10-02', '2028-10-08', '2028-10-19', '2028-11-11', '2028-12-25'
-    ];
-    
-    $currentDateStr = $nw->format('Y-m-d');
-    $isHoliday = in_array($currentDateStr, $nseHolidays);
-    $isTradingHours = ($d >= 1 && $d <= 5 && $tv >= 555 && $tv <= 930 && !$isHoliday);
-    $data['market_status'] = $isTradingHours ? 'open' : 'closed';
-    
-    $data['last_updated'] = $nw->format('d M Y, h:i:s A'); $data['fetched_at'] = time();
-    if (file_exists($cf)) { $cachedData = json_decode(file_get_contents($cf), true); if ($cachedData) { if (empty($data['gainers']) && !empty($cachedData['gainers'])) $data['gainers'] = $cachedData['gainers']; if (empty($data['losers']) && !empty($cachedData['losers'])) $data['losers'] = $cachedData['losers']; if (empty($data['indices']) && !empty($cachedData['indices'])) $data['indices'] = $cachedData['indices']; if (empty($data['watchlist']) && !empty($cachedData['watchlist'])) $data['watchlist'] = $cachedData['watchlist']; } }
-    if (!empty($data['gainers']) || !empty($data['losers']) || !empty($data['indices']) || !empty($data['watchlist'])) { @file_put_contents($cf, json_encode($data), LOCK_EX); } else { $data['error'] = 'Failed to fetch data from NSE. Please try again later.'; }
-    echo json_encode($data); exit;
-}
+// ========================================== ★ NSE India — Live Market (Separated Module Link) ==========================================
+// ?section=api_nse_data-এর পুরো handler এখন nse_market.php-তে — এখানে শুধু লিংক।
+//   • Auth-ক্রম হুবহু আগের মতো: উপরের session + approval check পাস করে এখানে পৌঁছলেই module লোড হয়।
+//   • Module-টি ?section=api_nse_data হলে JSON দিয়ে exit করে; অন্য section হলে শুধু
+//     nse_market_page() ফাংশনটি রেডি রাখে — নিচের elseif ($section === "nse_market") ব্লক সেটি ডাকে।
+// =======================================================================================================================================
+require_once __DIR__ . '/nse_market.php';
 
 if (!isset($_SESSION['user_id'])) { header('Location: ?page=admin_login'); exit; }
 try {
@@ -2563,28 +2530,7 @@ a.stat-card:hover .stat-label{color:var(--blue)}
     .cat-panel-row{grid-template-columns:1fr}
     .home-cat-grid{grid-template-columns:1fr}
 }
-.nse-india-theme .nse-ticker{background:#000080;color:#fff;border-radius:10px;padding:14px 18px;margin-bottom:22px;overflow:hidden;box-shadow:0 4px 15px rgba(0,0,0,0.2);border:1px solid #FF9933;}
-.nse-india-theme .nse-ticker-title{font-size:11px;color:#FF9933;font-weight:700;text-transform:uppercase;letter-spacing:1px;margin-bottom:10px;display:flex;align-items:center;gap:6px}
-.nse-india-theme .nse-indices{display:flex;gap:16px;flex-wrap:wrap}
-.nse-india-theme .nse-idx-item{font-size:12px}
-.nse-india-theme .nse-idx-name{color:#eee;font-size:10px}
-.nse-india-theme .nse-idx-val{font-weight:700;font-size:14px}
-.nse-india-theme .nse-idx-up{color:#22c55e}
-.nse-india-theme .nse-idx-down{color:#ef4444}
-.nse-india-theme .panel{background:#fff;border:1px solid #FF9933;border-radius:10px;margin-bottom:22px;overflow:hidden;box-shadow:0 4px 10px rgba(0,0,0,0.05);}
-.nse-india-theme .panel-header{background:linear-gradient(90deg,#FF9933 0%,#FFFFFF 50%,#138808 100%);padding:10px 18px;border-bottom:2px solid #000080;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;}
-.nse-india-theme .panel-title{font-size:14px;font-weight:800;display:flex;align-items:center;gap:7px;color:#000080;text-shadow:0 1px 2px rgba(255,255,255,0.5);}
-.nse-india-theme .panel-title i{color:#000080;}
-.nse-india-theme .panel-body{padding:0;background:#fff;}
-.nse-india-theme .data-table{width:100%;border-collapse:collapse;}
-.nse-india-theme .data-table th{background:#f8f9fa;color:#000080;padding:10px 12px;font-size:11px;font-weight:700;text-align:left;text-transform:uppercase;letter-spacing:.5px;border-bottom:2px solid #138807;}
-.nse-india-theme .data-table td{padding:10px 12px;font-size:13px;border-bottom:1px solid #eee;color:#333;vertical-align:middle;}
-.nse-india-theme .data-table tr:hover td{background:#fff9f2;}
-.nse-status-live { color: #22c55e; font-weight: 700; animation: blinkText 1s infinite; }
-.nse-status-closed { color: #ef4444; font-weight: 700; }
-.nse-signal-anim { display: inline-block; animation: signalMove 1s infinite ease-in-out; }
-@keyframes blinkText { 0% { opacity: 1; } 50% { opacity: 0.2; } 100% { opacity: 1; } }
-@keyframes signalMove { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+/* ★ NSE India — Live Market CSS → nse_market.php (nse_market_page() নিজেই <style> ট্যাগসহ আনে) */
 .tags-wrapper { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px; border: 2px solid var(--border); border-radius: 8px; background: var(--bg); min-height: 48px; align-items: center; transition: all 0.25s; cursor: text; }
 .tags-wrapper:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-light); background: var(--card); }
 .tag-pill { display: inline-flex; align-items: center; gap: 6px; background: linear-gradient(135deg, var(--accent), var(--accent-dark)); color: #fff; padding: 5px 12px; border-radius: 20px; font-size: 12px; font-weight: 600; box-shadow: 0 2px 5px rgba(196,30,58,.3); animation: tagPop 0.3s ease; }
@@ -4798,32 +4744,7 @@ document.addEventListener('DOMContentLoaded', function() {
 </script>
 
 <?php elseif ($section === "nse_market" && hasPerm('nse_market')): ?>
-<div class="nse-india-theme">
-    <div class="admin-topbar"><h1><i class="fas fa-chart-line" style="color:#FF9933"></i> NSE India — Live Market</h1></div>
-    <div class="nse-ticker" id="nseTicker">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid rgba(255,255,255,0.2);flex-wrap:wrap;gap:10px;">
-            <div class="nse-ticker-title" style="margin-bottom:0"><i class="fas fa-signal"></i> NSE Market Status</div>
-            <div style="display:flex;gap:15px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
-                <div id="nseTimeDate" style="font-size:13px;color:#fff;font-weight:600;line-height:1.4;text-align:right;background:rgba(255,255,255,0.1);padding:5px 12px;border-radius:6px;border:1px solid rgba(255,255,255,0.2);"><i class="far fa-calendar-alt" style="color:#FF9933;margin-right:5px;"></i> -- --- ----<br><i class="far fa-clock" style="color:#138808;margin-right:5px;"></i> --:--:-- (IST)</div>
-                <div id="nseRefreshTimer" style="font-size:11px;color:#138808;font-weight:600;min-width:140px;text-align:right;"><i class="fas fa-hourglass-half"></i> Waiting...</div>
-            </div>
-        </div>
-        <div id="nseContent" style="min-height:60px;display:flex;align-items:center;color:#eee"><i class="fas fa-spinner fa-spin" style="margin-right:8px"></i> Please wait...</div>
-    </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:22px">
-        <div class="panel"><div class="panel-header"><div class="panel-title"><i class="fas fa-arrow-trend-up"></i> Top Gainers</div></div><div class="panel-body" style="padding:0"><table class="data-table" id="nseGainers"><thead><tr><th>Symbol</th><th>Price</th><th>Change</th></tr></thead><tbody><tr><td colspan="3" style="text-align:center;color:var(--muted);padding:20px"><i class="fas fa-spinner fa-spin"></i> Loading...</td></tr></tbody></table></div></div>
-        <div class="panel"><div class="panel-header"><div class="panel-title"><i class="fas fa-arrow-trend-down"></i> Top Losers</div></div><div class="panel-body" style="padding:0"><table class="data-table" id="nseLosers"><thead><tr><th>Symbol</th><th>Price</th><th>Change</th></tr></thead><tbody><tr><td colspan="3" style="text-align:center;color:var(--muted);padding:20px"><i class="fas fa-spinner fa-spin"></i> Loading...</td></tr></tbody></table></div></div>
-    </div>
-    <div class="panel"><div class="panel-header"><div class="panel-title"><i class="fas fa-eye"></i> Live Share Market Company List (Watchlist)</div></div><div class="panel-body" style="padding:0"><table class="data-table" id="nseWatchlist"><thead><tr><th>Company</th><th>Price</th><th>Change</th><th>High</th><th>Low</th><th>Volume</th></tr></thead><tbody><tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px"><i class="fas fa-spinner fa-spin"></i> Loading...</td></tr></tbody></table></div></div>
-</div>
-<script>
-function updateNSEClock(){var now=new Date();var utc=now.getTime()+(now.getTimezoneOffset()*60000);var istDate=new Date(utc+5.5*3600000);var day=String(istDate.getDate()).padStart(2,'0');var mn=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];var month=mn[istDate.getMonth()];var year=istDate.getFullYear();var dateStr=day+' '+month+' '+year;var hours=istDate.getHours();var ampm=hours>=12?'PM':'AM';hours=hours%12;hours=hours?hours:12;var minutes=String(istDate.getMinutes()).padStart(2,'0');var seconds=String(istDate.getSeconds()).padStart(2,'0');var timeStr=String(hours).padStart(2,'0')+':'+minutes+':'+seconds+' '+ampm;var el=document.getElementById('nseTimeDate');if(el)el.innerHTML='<i class="far fa-calendar-alt" style="color:#FF9933;margin-right:5px;"></i> '+dateStr+'<br><i class="far fa-clock" style="color:#138808;margin-right:5px;"></i> '+timeStr+' (IST)';}
-setInterval(updateNSEClock,1000);updateNSEClock();
-var isNSELoading=false,nextRefreshTime=0,countdownInterval=null;
-function scheduleNextRefresh(delay){nextRefreshTime=Date.now()+delay;if(countdownInterval)clearInterval(countdownInterval);countdownInterval=setInterval(function(){var t=document.getElementById('nseRefreshTimer');if(!t)return;if(isNSELoading){t.innerHTML='<i class="fas fa-sync-alt fa-spin"></i> Fetching data from NSE...';return;}var r=Math.max(0,(nextRefreshTime-Date.now())/1000);if(r>0){t.innerHTML='<i class="fas fa-clock"></i> Next auto-refresh in '+r.toFixed(1)+'s';}else{t.innerHTML='<i class="fas fa-sync-alt fa-spin"></i> Refreshing...';}},100);}
-function loadNSE(){if(isNSELoading)return;isNSELoading=true;var t=document.getElementById('nseRefreshTimer');if(t)t.innerHTML='<i class="fas fa-sync-alt fa-spin"></i> Fetching data from NSE...';fetch('?page=admin_dashboard&section=api_nse_data').then(function(r){return r.json();}).then(function(data){var src=data._source||'live';var sc=data.market_status==='open'?'#22c55e':'#ef4444';var st=data.market_status==='open'?'<span class="nse-status-live">LIVE</span>':'<span class="nse-status-closed">CLOSED</span>';var signalIcon=data.market_status==='open'?'<i class="fas fa-signal nse-signal-anim"></i>':'<i class="fas fa-signal"></i>';var ih='';if(data.indices&&data.indices.length>0){data.indices.forEach(function(idx){var cls=idx.change>=0?'nse-idx-up':'nse-idx-down';var ar=idx.change>=0?'&#9650;':'&#9660;';ih+='<div class="nse-idx-item"><div class="nse-idx-name">'+idx.symbol+'</div><div class="nse-idx-val '+cls+'">'+idx.last.toFixed(2)+' <span style="font-size:11px">'+ar+' '+Math.abs(idx.change).toFixed(2)+' ('+Math.abs(idx.changePercent).toFixed(2)+'%)</span></div></div>';});}document.getElementById('nseContent').innerHTML='<div class="nse-ticker-title" style="margin-bottom:10px">'+signalIcon+' Market Status &mdash; '+st+' <span style="color:#555;font-size:9px">['+src+']</span></div><div class="nse-indices">'+ih+'</div>';if(data.error)document.getElementById('nseContent').innerHTML+='<div style="color:#ef4444;font-size:12px;margin-top:8px"><i class="fas fa-exclamation-triangle"></i> '+data.error+'</div>';function ft(id,rows,cols){var tb=document.querySelector('#'+id+' tbody');if(!rows||!rows.length){var eh='<tr><td colspan="'+cols+'" style="text-align:center;color:var(--muted);padding:20px">No data</td></tr>';if(tb.innerHTML!==eh)tb.innerHTML=eh;return;}var nh=rows.map(function(r){var cls=(r.change||0)>=0?'nse-idx-up':'nse-idx-down';var sg=(r.change||0)>=0?'+':'';var sh='';if(cols===6){sh='<td style="font-weight:600"><div>'+(r.name||r.symbol)+'</div><small style="color:#888;font-weight:400">'+r.symbol+'</small></td>';}else{sh='<td style="font-weight:600>'+r.symbol+'</td>';}var h=sh+'<td style="font-weight:700>'+r.last.toFixed(2)+'</td><td class="'+cls+'" style="font-weight:600">'+sg+(r.change||0).toFixed(2)+' ('+sg+(r.changePercent||0).toFixed(2)+'%)</td>';if(cols>3)h+='<td>'+(r.high||0).toFixed(2)+'</td><td>'+(r.low||0).toFixed(2)+'</td><td>'+Number(r.volume||0).toLocaleString()+'</td>';return '<tr>'+h+'</tr>';}).join('');if(tb.innerHTML!==nh)tb.innerHTML=nh;}ft('nseGainers',data.gainers,3);ft('nseLosers',data.losers,3);ft('nseWatchlist',data.watchlist,6);isNSELoading=false;scheduleNextRefresh(500);}).catch(function(err){document.getElementById('nseContent').innerHTML='<div style="color:#ef4444"><i class="fas fa-exclamation-triangle"></i> Data load failed: '+err.message+'</div>';isNSELoading=false;scheduleNextRefresh(500);});}
-loadNSE();
-</script>
+<?php /* ★ NSE India — Live Market-এর পুরো পেজ (CSS + HTML + JS) → nse_market.php */ nse_market_page(); ?>
 
 <?php elseif ($section === "password" && hasPerm('password')): ?>
 <div class="admin-topbar"><h1><i class="fas fa-key" style="color:var(--purple)"></i> Change Password</h1></div>

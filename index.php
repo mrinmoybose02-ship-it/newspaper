@@ -2807,6 +2807,13 @@ a{color:inherit;text-decoration:none}img{max-width:100%;display:block}
 .single-content{font-size:16px;line-height:1.9;color:#333}
 .single-content p{margin-bottom:14px}
 .single-content h2,.single-content h3,.single-content h4{font-family:'Noto Serif Bengali',serif;margin:20px 0 10px;color:#1a1a1a}
+/* ★ বুলেট লিস্ট ফিক্স: হেডিংয়ের গা-ঘেঁষা গ্যাপ সরিয়ে বুলেটগুলো ঠিক কালো লেখার নিচে বসবে,
+   বুলেট ডট কালো ও একটু বড়, আইটেমগুলোর উপর-নিচ ফাঁক কম, আর পুরো লিস্ট ডানে একটু সরানো। */
+.single-content ul,.single-content ol{margin:10px 0 16px 0;padding-left:45px;list-style:disc}
+.single-content ul li,.single-content ol li{margin:0 0 5px 0;padding:0;line-height:1.9}
+.single-content ul li::marker,.single-content ol li::marker{color:#1a1a1a;font-size:1.25em;line-height:1}
+.single-content ul li:last-child,.single-content ol li:last-child{margin-bottom:0}
+.single-content h2 + ul,.single-content h3 + ul,.single-content h4 + ul,.single-content h2 + ol,.single-content h3 + ol,.single-content h4 + ol{margin-top:6px}
 /* ★ v7.33: আর্টিকেলের ভেতরের ছবি একটু wide — 80% প্রস্থ, 420px উচ্চতা ক্যাপ */
 .single-content img {
     max-width: 80%;

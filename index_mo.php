@@ -98,6 +98,9 @@ if (isset($_GET['ajax_today_news'])) {
             $n['image_url'] = $imgUrl;
 
             // ★ v3.63: Language-aware time labels
+            // ★ v3.117: minutes now converted to Bengali digits in bn mode —
+            //    "1 মিনিট আগে" previously showed a lone English 1 that read
+            //    badly next to Bengali text; now "১ মিনিট আগে" with Bengali font.
             $ts = strtotime($n['created_at']);
             $n['time_ago'] = '';
             if ($ts) {
@@ -108,7 +111,7 @@ if (isset($_GET['ajax_today_news'])) {
                     $n['time_ago'] = $ajaxIsEn ? 'Just now' : 'এইমাত্র';
                 } elseif ($diff < 3600) {
                     $m = (int)($diff / 60);
-                    $n['time_ago'] = $ajaxIsEn ? $m . ' min ago' : $m . ' মিনিট আগে';
+                    $n['time_ago'] = $ajaxIsEn ? $m . ' min ago' : str_replace($enDigits, $bnDigits, (string)$m) . ' মিনিট আগে';
                 } elseif ($diff < 86400) {
                     $n['time_ago'] = date('h:i A', $ts);
                 } else {
@@ -302,9 +305,10 @@ try {
         $chars = str_split($ucTotalEN);
         foreach ($chars as $char) {
             if ($char === ',') {
-                $counterHTML .= '<span style="display:inline-flex;align-items:center;justify-content:center;width:3px;height:12px;color:rgba(255,255,255,.5);font-size:8px;font-weight:700;font-family:monospace;">,</span>';
+                $counterHTML .= '<span style="display:inline-flex;align-items:center;justify-content:center;width:4px;height:14px;color:rgba(255,255,255,.5);font-size:10px;font-weight:700;font-family:monospace;">,</span>';
             } else {
-                $counterHTML .= '<span style="display:inline-flex;align-items:center;justify-content:center;width:10px;height:12px;background:#000;color:#fff;font-size:8px;font-weight:700;font-family:monospace;border-radius:1px;border:1px solid rgba(255,255,255,.2);line-height:1;margin:0 0.5px;">' . $char . '</span>';
+                /* ★ v3.117: digit box was 10x12px @8px — Bengali digits unreadable; enlarged. */
+                $counterHTML .= '<span style="display:inline-flex;align-items:center;justify-content:center;width:12px;height:14px;background:#000;color:#fff;font-size:10px;font-weight:700;font-family:monospace;border-radius:1px;border:1px solid rgba(255,255,255,.2);line-height:1;margin:0 0.5px;">' . $char . '</span>';
             }
         }
         $ucFooterHTML = '<span style="display:inline-flex;align-items:center;font-size:7px;color:rgba(255,255,255,.6);letter-spacing:.5px;text-transform:uppercase;font-weight:600;margin-right:2px;">'
@@ -1789,6 +1793,33 @@ if (preg_match('#<div class="breaking-bar"[^>]*>(.*?)</div>\s*(?:<!--|$|<div cla
     }
 }
 
+// ★ v3.119: BREAKING BAR ON EVERY PAGE (breaking news sob page a dekhabe)
+//    Problem: $breakingItems comes ONLY from HTML extraction of index.php's
+//    output. On single-article pages (?page=single) and the video page
+//    (?page=videos) index.php does not render a .breaking-bar, so the array
+//    stayed EMPTY → the breaking bar never appeared on those pages.
+//    Fix: if extraction found nothing, query the DB directly for today's
+//    latest published news titles (same WHERE clause as the bell popup in
+//    v3.46) so every page type can render the bar.
+if (empty($breakingItems) && isset($pdo)) {
+    try {
+        @$pdo->exec("SET NAMES utf8mb4");
+        $_bk_stmt = $pdo->query("SELECT n.title
+                                  FROM news n
+                                  WHERE n.status = 'published'
+                                    AND n.created_at <= NOW()
+                                    AND DATE(n.created_at) = CURDATE()
+                                  ORDER BY n.created_at DESC
+                                  LIMIT 10");
+        $_bk_titles = $_bk_stmt ? $_bk_stmt->fetchAll(PDO::FETCH_COLUMN) : [];
+        foreach ($_bk_titles as $_bk_t) {
+            $_bk_t = trim((string)$_bk_t);
+            if ($_bk_t !== '' && mb_strlen($_bk_t, 'UTF-8') > 8) $breakingItems[] = $_bk_t;
+        }
+        $breakingItems = array_values(array_unique($breakingItems));
+    } catch (Exception $_bk_e) { /* DB down → no bar, page still renders */ }
+}
+
 // Popular posts
 $popularPosts = [];
 if (preg_match_all('#<a href="([^"]+)"\s+class="pop-item"[^>]*>\s*<img src="([^"]+)"[^>]*>\s*<div class="pi-info">\s*<div class="pi-t"[^>]*>([^<]+)</div>\s*<div class="pi-m"[^>]*>([^<]+)</div>#u', $html, $pm)) {
@@ -2672,6 +2703,54 @@ img { max-width: 100%; display: block; }
 }
 .icon-btn.lang-btn:hover { background: rgba(255,255,255,.3); }
 
+/* ★ v3.119: BREAKING BAR on the single article page too
+   (breaking news sob page a dekhabe) — same styles as the home template
+   (v3.118: 34px bar, 13px/600 Bengali-capable font so ১ stays clear). */
+.breaking-bar {
+    background: var(--red-dark);
+    color: #fff;
+    overflow: hidden;
+    white-space: nowrap;
+    height: 34px;
+    display: flex;
+    align-items: center;
+    position: relative;
+}
+.breaking-bar .label {
+    background: var(--gold);
+    color: #000;
+    padding: 0 12px;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', sans-serif;
+    font-weight: 700;
+    font-size: 12px;
+    letter-spacing: .5px;
+    flex-shrink: 0;
+    z-index: 2;
+}
+.breaking-bar .track {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    width: max-content;
+    animation: brkScrollX 80s linear infinite;
+    padding-left: 20px;
+}
+.breaking-bar:hover .track { animation-play-state: paused; }
+.breaking-bar .track span {
+    padding: 0 30px;
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', sans-serif;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.4;
+}
+@keyframes brkScrollX {
+    0% { transform: translateX(0); }
+    100% { transform: translateX(-50%); }
+}
+
 /* ★ v3.28: Date & time — always visible */
 .header-datetime {
     display: flex !important;
@@ -2902,10 +2981,15 @@ img { max-width: 100%; display: block; }
 .art-summary .summary-text {
     flex: 1 1 0;               /* basis 0: grow into remaining space, never claim max-content width */
     min-width: 0;              /* allow wrapping inside, never overflow */
-    font-size: 14px;
-    line-height: 1.7;
-    color: #5d4037;
-    font-weight: 500;
+    /* ★ v3.117: Bengali digits (১২৩…) inside headline were unreadable —
+       stroke too thin & matra vanished at 14px/500. Explicit Bengali font,
+       slightly bigger size and darker color so ১ renders clearly. */
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', sans-serif;
+    font-size: 15px;
+    line-height: 1.8;
+    color: #4e342e;
+    font-weight: 600;
+    letter-spacing: .2px;
 }
 
 /* Image */
@@ -3306,13 +3390,14 @@ img { max-width: 100%; display: block; }
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 11px;
-    height: 15px;
-    padding: 0 2px;
+    /* ★ v3.117: was 11x15px @9px — Bengali digits unreadable; enlarged box. */
+    min-width: 13px;
+    height: 17px;
+    padding: 0 3px;
     background: #000;
     color: #fff;
     font-family: 'Hind Siliguri', 'Courier New', monospace;
-    font-size: 9px;
+    font-size: 11px;
     font-weight: 700;
     border-radius: 1px;
     border: 1px solid rgba(255,255,255,.15);
@@ -3404,8 +3489,10 @@ body.sidebar-open { overflow: hidden; }
 /* ★ v3.113: badge pinned into the fixed badge column (right:36px) */
 .app-sidebar .sb-cat-count {
     position: absolute; right: 36px; top: 50%; transform: translateY(-50%);
-    background: var(--red); color: #fff; font-size: 10px;
-    font-weight: 700; padding: 2px 8px; border-radius: 10px; min-width: 22px;
+    background: var(--red); color: #fff; font-size: 12px;
+    /* ★ v3.117: Bengali font so ১ keeps its matra+stroke; was 10px (unreadable). */
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', sans-serif;
+    font-weight: 700; padding: 2px 8px; border-radius: 10px; min-width: 24px;
     text-align: center; flex-shrink: 0; line-height: 1.4;
 }
 .app-sidebar .sb-cat-item:hover .sb-cat-count { background: #fff; color: var(--red); }
@@ -3436,8 +3523,13 @@ body.sidebar-open { overflow: hidden; }
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .app-sidebar .sb-sub-count {
-    font-size: 9px; color: var(--muted); background: var(--bg);
-    padding: 1px 5px; border-radius: 6px; flex-shrink: 0;
+    /* ★ v3.117: Bengali digits were unreadable at 9px — bigger size,
+       Bengali-capable font and more padding so ১ keeps its matra+stroke. */
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', sans-serif;
+    font-size: 11px; font-weight: 600; line-height: 1.3;
+    color: var(--muted); background: var(--bg);
+    padding: 2px 7px; border-radius: 6px; flex-shrink: 0;
+    min-width: 18px; text-align: center;
 }
 
 /* RESPONSIVE */
@@ -3476,8 +3568,26 @@ body.sidebar-open { overflow: hidden; }
         </button>
     </div>
 </header>
-
 HTML;
+
+    // ★ v3.119: Breaking bar on the single article page too —
+    // same markup as the home template. $breakingItems is filled by the
+    // v3.119 DB fallback, so the bar shows here even though index.php's
+    // single-page HTML has no .breaking-bar to extract from.
+    if (!empty($breakingItems)) {
+        $breakingTrack = '';
+        foreach ($breakingItems as $bi) {
+            $breakingTrack .= '<span>' . htmlspecialchars($bi) . '</span>';
+        }
+        // Duplicate for marquee
+        $breakingTrack .= $breakingTrack;
+        $newSingleHTML .= <<<HTML
+<div class="breaking-bar">
+    <div class="label"><i class="fas fa-bolt"></i> {$L['breaking']}</div>
+    <div class="track">{$breakingTrack}</div>
+</div>
+HTML;
+    }
 
     // If article data extraction failed, show error
     if (empty($article['title'])) {
@@ -4178,7 +4288,7 @@ body.sidebar-open{overflow:hidden}
 .app-sidebar .sb-cat-item:hover,.app-sidebar .sb-cat-item.active{background:rgba(183,28,28,.06);color:var(--red)}
 .app-sidebar .sb-cat-item i{width:24px;height:24px;display:flex;align-items:center;justify-content:center;background:rgba(183,28,28,.08);color:var(--red);border-radius:4px;font-size:11px;flex-shrink:0}
 .app-sidebar .sb-cat-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.app-sidebar .sb-cat-count{position:absolute;right:36px;top:50%;transform:translateY(-50%);background:var(--red);color:#fff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:10px;min-width:22px;text-align:center}
+.app-sidebar .sb-cat-count{position:absolute;right:36px;top:50%;transform:translateY(-50%);background:var(--red);color:#fff;font-size:12px;font-family:'Hind Siliguri','Noto Sans Bengali',sans-serif;font-weight:700;padding:2px 8px;border-radius:10px;min-width:24px;text-align:center}
 @media(max-width:600px){.video-grid{grid-template-columns:repeat(2,1fr);gap:8px}.video-play-btn{width:40px;height:40px}.video-play-btn i{font-size:14px}.video-card-title{font-size:12px}.video-card-body{padding:6px 8px 8px}}
 @media(max-width:380px){.video-grid{grid-template-columns:1fr}}
 @media(min-width:769px){.video-grid{max-width:900px;margin:0 auto}}
@@ -4189,6 +4299,14 @@ body.sidebar-open{overflow:hidden}
 .cat-tab.active{color:var(--red);border-bottom-color:var(--red);font-weight:700}
 .cat-tab.home-tab{color:var(--red);font-weight:700}
 .cat-tab .ct-icon{margin-right:4px;font-size:11px;opacity:.6}
+/* ★ v3.119: BREAKING BAR on the video page too (breaking news sob page a
+   dekhabe) — same compact styles as the other templates (v3.118 sizing). */
+.breaking-bar{background:var(--red-dark);color:#fff;overflow:hidden;white-space:nowrap;height:34px;display:flex;align-items:center;position:relative}
+.breaking-bar .label{background:var(--gold);color:#000;padding:0 12px;height:100%;display:flex;align-items:center;font-family:'Hind Siliguri','Noto Sans Bengali',sans-serif;font-weight:700;font-size:12px;letter-spacing:.5px;flex-shrink:0;z-index:2}
+.breaking-bar .track{display:flex;align-items:center;height:100%;width:max-content;animation:vpBrkX 80s linear infinite;padding-left:20px}
+.breaking-bar:hover .track{animation-play-state:paused}
+.breaking-bar .track span{padding:0 30px;font-family:'Hind Siliguri','Noto Sans Bengali',sans-serif;font-size:13px;font-weight:600;line-height:1.4}
+@keyframes vpBrkX{0%{transform:translateX(0)}100%{transform:translateX(-50%)}}
 </style>
 </head>
 <body class="app-view">
@@ -4202,6 +4320,23 @@ body.sidebar-open{overflow:hidden}
     </div>
 </header>
 HTML;
+
+    // ★ v3.119: Breaking bar — DB fallback (v3.119) fills $breakingItems
+    // even though index.php's video page HTML has no bar to extract from.
+    if (!empty($breakingItems)) {
+        $breakingTrack = '';
+        foreach ($breakingItems as $bi) {
+            $breakingTrack .= '<span>' . htmlspecialchars($bi) . '</span>';
+        }
+        // Duplicate for marquee
+        $breakingTrack .= $breakingTrack;
+        $_videoPageHTML .= <<<HTML
+<div class="breaking-bar">
+    <div class="label"><i class="fas fa-bolt"></i> {$L['breaking']}</div>
+    <div class="track">{$breakingTrack}</div>
+</div>
+HTML;
+    }
 
     // ★ v3.108: Category tabs bar (same as home page) — shows "ভিডিও" tab as active
     $_vpVisibleCats = array_slice($catList, 0, 5);
@@ -4519,12 +4654,15 @@ img { max-width: 100%; display: block; }
     right: -2px;
     background: var(--gold);
     color: #000;
-    font-size: 9px;
+    /* ★ v3.117: was 9px — Bengali digits (১, ২…) unreadable; bumped + Bengali font. */
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', sans-serif;
+    font-size: 11px;
     font-weight: 700;
-    padding: 1px 5px;
+    padding: 1px 6px;
     border-radius: 8px;
-    min-width: 14px;
+    min-width: 16px;
     text-align: center;
+    line-height: 1.3;
 }
 
 /* Search overlay */
@@ -4573,7 +4711,7 @@ img { max-width: 100%; display: block; }
     color: #fff;
     overflow: hidden;
     white-space: nowrap;
-    height: 32px;
+    height: 34px;             /* ★ v3.118: was 32px — room for the taller 13px Bengali text */
     display: flex;
     align-items: center;
     position: relative;
@@ -4585,8 +4723,9 @@ img { max-width: 100%; display: block; }
     height: 100%;
     display: flex;
     align-items: center;
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', sans-serif;  /* ★ v3.118: ব্রেকিং needs a Bengali-capable font */
     font-weight: 700;
-    font-size: 11px;
+    font-size: 12px;           /* ★ v3.118: was 11px — Bengali conjuncts too small */
     letter-spacing: .5px;
     flex-shrink: 0;
     z-index: 2;
@@ -4602,8 +4741,13 @@ img { max-width: 100%; display: block; }
 .breaking-bar:hover .track { animation-play-state: paused; }
 .breaking-bar .track span {
     padding: 0 30px;
-    font-size: 12px;
-    font-weight: 500;
+    /* ★ v3.118: Bengali digits (১২৩…) in breaking headlines were a mushy
+       ~8px blob on the dark-red bar — matra and strokes fused together.
+       Bumped size + weight + explicit Bengali font so ১ reads clearly. */
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', sans-serif;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.4;
 }
 @keyframes scroll-x {
     0% { transform: translateX(0); }
@@ -4794,7 +4938,7 @@ img { max-width: 100%; display: block; }
 }
 .side-item .si-body { padding: 8px 10px 10px; }
 .side-item .si-cat {
-    font-size: 9px;
+    font-size: 10px;           /* ★ v3.117: was 9px — Bengali text/digits unclear */
     color: var(--red);
     font-weight: 700;
     text-transform: uppercase;
@@ -4859,7 +5003,7 @@ img { max-width: 100%; display: block; }
 }
 .news-card .nc-body { padding: 8px 10px 10px; flex: 1; display: flex; flex-direction: column; }
 .news-card .nc-cat {
-    font-size: 9px;
+    font-size: 10px;           /* ★ v3.117: was 9px — Bengali text/digits unclear */
     color: var(--red);
     font-weight: 700;
     text-transform: uppercase;
@@ -5101,13 +5245,14 @@ img { max-width: 100%; display: block; }
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 11px;
-    height: 15px;
-    padding: 0 2px;
+    /* ★ v3.117: was 11x15px @9px — Bengali digits unreadable; enlarged box. */
+    min-width: 13px;
+    height: 17px;
+    padding: 0 3px;
     background: #000;
     color: #fff;
     font-family: 'Hind Siliguri', 'Courier New', monospace;
-    font-size: 9px;
+    font-size: 11px;
     font-weight: 700;
     border-radius: 1px;
     border: 1px solid rgba(255,255,255,.15);
@@ -5257,7 +5402,7 @@ img { max-width: 100%; display: block; }
     object-fit: cover;
 }
 .news-popup .np-item .npi-cat {
-    font-size: 9px;
+    font-size: 10px;           /* ★ v3.117: was 9px — Bengali text/digits unclear */
     color: var(--red);
     font-weight: 700;
     text-transform: uppercase;
@@ -5277,9 +5422,10 @@ img { max-width: 100%; display: block; }
     overflow: hidden;
 }
 .news-popup .np-item .npi-time {
-    font-size: 10px;
+    font-size: 12px;           /* ★ v3.117: was 10px — Bengali digits (১ মিনিট…) unclear */
     color: var(--muted);
     margin-top: 2px;
+    line-height: 1.4;
 }
 .news-popup .np-empty {
     padding: 30px 20px;
@@ -5387,11 +5533,13 @@ img { max-width: 100%; display: block; }
     transform: translateY(-50%);
     background: var(--red);
     color: #fff;
-    font-size: 10px;
+    font-size: 12px;
+    /* ★ v3.117: Bengali font so ১ keeps its matra+stroke; was 10px (unreadable). */
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', sans-serif;
     font-weight: 700;
     padding: 2px 8px;
     border-radius: 10px;
-    min-width: 22px;
+    min-width: 24px;
     text-align: center;
     flex-shrink: 0;
     line-height: 1.4;
@@ -5480,12 +5628,18 @@ img { max-width: 100%; display: block; }
     white-space: nowrap;
 }
 .app-sidebar .sb-sub-count {
-    font-size: 9px;
+    /* ★ v3.117: Bengali digits unreadable at 9px — bigger + Bengali font. */
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.3;
     color: var(--muted);
     background: var(--bg);
-    padding: 1px 5px;
+    padding: 2px 7px;
     border-radius: 6px;
     flex-shrink: 0;
+    min-width: 18px;
+    text-align: center;
 }
 
 /* Overlay when sidebar open */

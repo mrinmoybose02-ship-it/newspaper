@@ -590,6 +590,575 @@ if (typeof CKEDITOR !== 'undefined') {
 
 
     // ============================================================
+    // ★ FACEBOOK PHOTO EMBED (v3 — gap-free auto-height) — টুলবারে
+    // "Insert Facebook Photo" বাটন। YtVideo বাটনের ঠিক পাশে Facebook-নীল
+    // বাটন। ক্লিক করলেই ছোট্ট ভাসমান প্যানেল খুলবে — সেখানে Facebook ছবির
+    // লিংক বা এমবেড কোড পেস্ট করে সাইজ বেছে "Embed Photo" চাপলেই কার্সরের
+    // জায়গায় ছবিটা বসে যাবে।
+    //
+    // কোন কোন ইনপুট কাজ করবে:
+    //   • Facebook-এর ছবি থেকে নেওয়া এমবেড কোড (plugins/photo.php বা
+    //     plugins/post.php iframe) বা XFBML (class="fb-post")
+    //   • ছবির সরাসরি লিংক: facebook.com/photo/?fbid=...&set=... বা
+    //     photo.php?fbid=...&set=... (m.facebook.com লিংকও চলবে)
+    //   • প্রোফাইল-পাথ লিংক: facebook.com/USERNAME/photos/a.SET/FBID/
+    //   • share/p/..., /posts/... — এগুলো ছবিসহ পুরো পোস্ট-কার্ড হিসেবে বসে
+    //
+    // ★ v2 ফিক্স — "refused to connect": পুরনো photo.php?fbid=... endpoint
+    //   Facebook বন্ধ করে দিয়েছে (404 + X-Frame-Options: DENY)। তাই এখন সব
+    //   এমবেড বসে অফিসিয়াল post.php?href=<ছবির পাবলিক লিংক> দিয়ে —
+    //   show_text=false দিলে শুধু ছবি, true দিলে ক্যাপশনসহ পুরো পোস্ট-কার্ড।
+    //
+    // ★ v3 ফিক্স — "ছবির নিচে অনেক ফাঁকা জায়গা": iframe-এর উচ্চতা আগে আন্দাজে
+    //   দেওয়া হত, ছবি ছোট/চওড়া হলে নিচে বিশাল ফাঁকা জায়গা থেকে যেত। এখন
+    //   প্যানেল Facebook-এর SDK দিয়ে একটা লুকানো fb-post রেন্ডার করে দেখে —
+    //   প্লাগইন নিজেই resize মেসেজে সঠিক উচ্চতা জানিয়ে দেয় (যেমন
+    //   width=480 → height=315; ফাঁকা জায়গা ~0) — embed iframe-টা ঠিক ততটুকুই
+    //   লম্বা হয়। মাপা না হলে ফল্যাক ফর্মুলা, আর ম্যানুয়াল উচ্চতা-ইনপুটও
+    //   আগের মতোই আছে। মাপার কাজ শুধু অ্যাডমিন প্যানেলে হয় — এমবেড করা
+    //   HTML-এ কোনো স্ক্রিপ্ট থাকে না, তাই সাইটের frontend-এ কিছু লাগে না।
+    //
+    // ★ v4 ফিক্স — "ছবি আর লেখার মাঝে গ্যাপ": এমবেড wrapper-এর 15px margin
+    //   আর পরের ফাঁকা লাইন (<p>&nbsp;</p>) এখন আর যোগ হয় না — ছবি ওপরে-নিচের
+    //   লেখার ঠিক পাশে বসে। পুরনো আর্টিকেলে আগে থেকে বসে থাকা গ্যাপগুলোও
+    //   এডিটরে খুললেই __igRepairDoc অটোমেটিক মুছে দেয় (wrapper-এর margin → 0,
+    //   ছবির ঠিক আগের/পরের ফাঁকা <p> মুছে যায়) — একবার সেভ করলেই সাইটেও
+    //   গ্যাপ চলে যাবে।
+    // ============================================================
+    CKEDITOR.plugins.add('fbphoto', {
+        init: function (editor) {
+            editor.addCommand('insertFbPhoto', {
+                exec: function (ed) { if (window.__fbPhotoPopup) window.__fbPhotoPopup.show(ed); }
+            });
+            editor.ui.addButton('FbPhoto', {
+                label: 'Facebook ছবি এমবেড — Facebook ছবির লিংক/এমবেড কোড দিয়ে আর্টিকেলে ছবি বসান',
+                command: 'insertFbPhoto',
+                // "image" = CKEditor-এর বিল্ট-ইন ছবি আইকন পুনর্ব্যবহার; নিচের CSS সেটাকে
+                // ঢেকে Facebook-নীল বাটন এঁকে দেয় — আলাদা আইকন ফাইল লাগে না
+                icon: 'image'
+            });
+        }
+    });
+
+    // বাটনের আইকন — কোনো ছবি ফাইল ছাড়াই CSS দিয়ে আঁকা Facebook-নীল চৌকোর
+    // ভেতরে সাদা হাতের-লেখা "f" (Facebook-এর মতো দেখতে)
+    (function () {
+        if (document.getElementById('__ckFbIconStyle')) return;
+        var st = document.createElement('style');
+        st.id = '__ckFbIconStyle';
+        st.textContent =
+            '.cke_button__fbphoto .cke_button_icon{background-image:none !important;background-color:#1877f2 !important;border-radius:4px;position:relative;}' +
+            '.cke_button__fbphoto .cke_button_icon::after{content:"f";position:absolute;left:50%;top:50%;-webkit-transform:translate(-50%,-54%);transform:translate(-50%,-54%);color:#fff;font-family:Georgia,\'Times New Roman\',serif;font-size:12px;font-weight:700;font-style:italic;line-height:1;}';
+        (document.head || document.getElementsByTagName('head')[0]).appendChild(st);
+    })();
+
+    // ============================================================
+    // ★ "Insert Facebook Photo" ভাসমান প্যানেল — লিংক ইনপুট + সাইজ ড্রপডাউন +
+    // উচ্চতা + "ক্যাপশনসহ পোস্ট" টিক-বক্স + Embed Photo বাটন + লাইভ প্রিভিউ।
+    // YouTube প্যানেলের মতোই: হেডার ধরে টেনে সরানো যায়, বাইরে ক্লিক বা Esc
+    // চাপলে বন্ধ হয়। ছবি শনাক্ত হলে Facebook SDK দিয়ে সঠিক উচ্চতাও মেপে নেয়
+    // (নিচে measuredHeight) — তাই এমবেডের নিচে বাড়তি ফাঁকা জায়গা থাকে না।
+    // ============================================================
+    window.__fbPhotoPopup = (function () {
+        var panel = null, headEl = null, closeBtn = null, urlIn = null, sizeSel = null,
+            heightIn = null, showChk = null, embedBtn = null, hintEl = null, prevBox = null, prevFrame = null;
+        var curEditor = null, moved = false, heightTouched = false, showTouched = false, prevTimer = 0;
+
+        function setHint(msg) { if (hintEl) hintEl.textContent = msg; }
+
+        function defaultHint() {
+            return 'Facebook ছবির লিংক বা এমবেড কোড পেস্ট করুন — ছবি শনাক্ত হলে Facebook-এর নিজস্ব রেন্ডার থেকে সঠিক উচ্চতা অটো-মাপা হবে (নিচে ফাঁকা জায়গা থাকবে না) এবং লাইভ প্রিভিউ দেখাবে।';
+        }
+
+        // এমবেড কোড থেকে iframe-এর উচ্চতা বের করে (পেলে সেটাই শুরুর উচ্চতা হয়)
+        function pickHeight(text) {
+            var m = String(text || '').match(/height=["']?([0-9]{2,4})/i);
+            return m ? parseInt(m[1], 10) : 0;
+        }
+
+        // m./web./mbasic. মোবাইল লিংক → www. (permalink সব জায়গায় একইভাবে খোলে)
+        function canon(u) {
+            return String(u).replace(/^(https?:\/\/)(?:m|web|mbasic)\./i, '$1www.');
+        }
+
+        // ---- ইনপুট (লিংক বা এমবেড কোড) থেকে ছবির তথ্য বের করে ----
+        // ফলাফল: {mode:'photo', href, fbid, height} = শুধু-ছবি ভিউ,
+        //        {mode:'post',  href,       height} = পুরো পোস্ট-কার্ড ভিউ।
+        // href = ছবি/পোস্টের পাবলিক permalink — এমবেড সবসময় এই permalink-টা
+        // Facebook-এর বর্তমান অফিসিয়াল post.php প্লাগইন দিয়ে বসে (নিচে buildSrc)।
+        function parsePhoto(text) {
+            text = String(text || '').trim();
+            if (!text) return null;
+            var m;
+            // ১) photo.php-এর পুরনো এমবেড কোড (HTML) → fbid+set থেকে ছবির
+            //    canonical permalink বানিয়ে নিই (photo.php plugin endpoint এখন
+            //    iframe-এ "refused to connect" দেখায়, তাই সেটা আর ব্যবহার হয় না)
+            if (text.indexOf('<') !== -1) {
+                m = text.match(/(?:facebook\.com|fb\.me)\/[^"'\s<>]*?photo\.php\?([^"'\s<>]+)/i);
+                if (m) {
+                    var fbid = (m[1].match(/(?:^|[?&])fbid=([0-9]+)/i) || [])[1];
+                    var set = (m[1].match(/(?:^|[?&])set=([a-zA-Z0-9_.-]+)/i) || [])[1];
+                    if (fbid) {
+                        return { mode: 'photo', fbid: fbid, height: pickHeight(text),
+                                 href: 'https://www.facebook.com/photo.php?fbid=' + fbid + (set ? '&set=' + set : '') };
+                    }
+                }
+            }
+            // ২) পুরো-পোস্ট এমবেড কোড: post.php?href=... → ভেতরের আসল লিংকটাই href
+            m = text.match(/post\.php\?[^"'\s<>]*?href=((?:https?%3[aA]%2[fF]%2[fF]|https?:\/\/)[^"'\s&<>]+)/i);
+            if (m) {
+                var href = m[1];
+                try { href = decodeURIComponent(m[1]); } catch (e) {}
+                return { mode: 'post', href: canon(href), height: pickHeight(text) };
+            }
+            // ৩) XFBML এমবেড: <div class="fb-post" data-href="..."> → পোস্ট-কার্ড
+            m = text.match(/data-href=["']([^"']+)["']/i);
+            if (m) return { mode: 'post', href: canon(m[1].replace(/&amp;/g, '&')), height: pickHeight(text) };
+            // ৪) অন্য কোনো এমবেড কোড হলে তার href/src-এর Facebook-লিংকটা ধরি
+            if (text.indexOf('<') !== -1) {
+                m = text.match(/(?:href|src)=["']([^"']*(?:facebook\.com|fb\.me|fb\.watch)[^"']*)["']/i);
+                if (!m) return null;
+                text = m[1].replace(/&amp;/g, '&');
+            }
+            // এখন হাতে Facebook-এর লিংক — ছবির লিংক কি না দেখি
+            var url = canon(text);
+            if (url.indexOf('//') === 0) url = 'https:' + url;
+            if (!/(?:facebook\.com|fb\.me|fb\.watch)\//i.test(url)) return null;
+            var fbid2 = (url.match(/[?&]fbid=([0-9]+)/i) || [])[1];
+            var set2 = (url.match(/[?&]set=([a-zA-Z0-9_.-]+)/i) || [])[1];
+            if (!fbid2) { // প্রোফাইল-পাথ লিংক: .../photos/a.SET/FBID/ বা .../photos/pcb.N/FBID/
+                var pm = url.match(/\/photos\/((?:pcb|gm|t|a)\.[0-9.]+)\/([0-9]+)/i);
+                if (pm) { fbid2 = pm[2]; set2 = set2 || pm[1]; }
+            }
+            // ছবির লিংক পেলে permalink হিসেবে ইউজারের দেওয়া লিংকটাই ব্যবহার করি
+            if (fbid2) return { mode: 'photo', fbid: fbid2, href: url, height: 0 };
+            // fbid নেই এমন পাবলিক লিংক (share/p/, /posts/, story.php, permalink)
+            if (/\/share\/p?\/|\/posts\/|story\.php|permalink\.php|fb\.me\/|\/photo\//i.test(url)) {
+                return { mode: 'post', href: url, height: 0 };
+            }
+            return null;
+        }
+
+        // ---- এমবেড iframe-এর src বানায় ----
+        // সবসময় Facebook-এর বর্তমান অফিসিয়াল "Embedded Posts" প্লাগইন
+        // (post.php?href=...) দিয়ে — এটাই Facebook এখন ছবির এমবেড কোডে দেয়।
+        // পুরনো photo.php?fbid=... endpoint-টা বন্ধ (404 + X-Frame-Options:
+        // DENY) — iframe-এ "www.facebook.com refused to connect" দেখাত, তাই
+        // বাদ। show_text=false দিলে একই প্লাগইন শুধু ছবিও দেখায় (Facebook-এর
+        // ডক: "Applied to photo post")।
+        function buildSrc(info, w, showText) {
+            return 'https://www.facebook.com/plugins/post.php?href=' + encodeURIComponent(info.href) +
+                '&show_text=' + (showText ? 'true' : 'false') + '&width=' + Math.min(w, 750);
+        }
+
+        // ড্রপডাউনের সাইজ → iframe-এর প্রস্থ (post প্লাগইনের সর্বোচ্চ 750)
+        function targetWidth(size) {
+            if (size === '480' || size === '640' || size === '750') return parseInt(size, 10);
+            return size === 'full' ? 750 : 560;
+        }
+
+        // ---- বেছে নেওয়া সাইজ/উচ্চতা অনুযায়ী এমবেডের HTML বানায় ----
+        // iframe-এর style-এ সবসময় max-width থাকে — নইলে নিচের পুরনো FB-রিপেয়ার
+        // কোড (__igRepairDoc) max-width না পেলে এমবেডটাকে 560px-এ ঠেলে দিত।
+        function buildHtml(info, size, h, showText) {
+            h = parseInt(h, 10); if (!h || h < 100) h = 620; if (h > 4000) h = 4000;
+            var w = targetWidth(size);
+            var frame = '<iframe src="' + buildSrc(info, w, showText) + '" style="border:none;overflow:hidden;width:100%;max-width:' +
+                (size === 'full' ? '100%' : w + 'px') + ';height:' + h + 'px;display:block;margin:auto;" scrolling="no" frameborder="0" allowfullscreen></iframe>';
+            // ★ v4 gap-fix: wrapper-এ কোনো margin থাকে না আর পরে ফাঁকা লাইন
+            // (<p>&nbsp;</p>) বসে না — ছবি ওপরে-নিচের লেখার ঠিক পাশে বসে।
+            if (size === 'full') {
+                return '<div data-fb-photo="1" style="position: relative; max-width: 100%; margin: 0;">' + frame + '</div>';
+            }
+            return '<div data-fb-photo="1" style="max-width: ' + w + 'px; margin: 0 auto;">' + frame + '</div>';
+        }
+
+        // ================= সঠিক উচ্চতা মাপা (v3 gap-fix) =================
+        // প্লাগইনের ভেতরের কনটেন্টের উচ্চতা = ছবির আসল aspect + ~105px
+        // হেডার/ফুটার — ছবি বদলালে উচ্চতাও বদলায়, তাই আন্দাজে দিলে নিচে
+        // ফাঁকা জায়গা বা কাটা পড়া লাগত। Facebook SDK একটা লুকানো fb-post
+        // রেন্ডার করলে প্লাগইন নিজেই "type=resize&width=W&height=H" মেসেজ
+        // পাঠিয়ে সঠিক উচ্চতা জানিয়ে দেয় — সেটাই ব্যবহার করি। মাপা কাজ
+        // শুধু এই অ্যাডমিন প্যানেলে হয়; এমবেড করা HTML-এ কোনো স্ক্রিপ্ট যায় না।
+
+        // Facebook SDK একবার লোড হয় (fbAsyncInit ধরি না — পেজের সেটআপের সাথে
+        // কোনো সংঘর্ষ না করে শুধু poll করি, ৮ সেকেন্ডে ব্যর্থ হলে ছেড়ে দিই)
+        var sdkState = 0, sdkCbs = []; // 0=শুরু হয়নি, 1=লোড হচ্ছে, 2=রেডি, 9=ব্যর্থ
+        function ensureSdk(cb) {
+            if (sdkState === 2) return cb(true);
+            if (sdkState === 9) return cb(false);
+            sdkCbs.push(cb);
+            if (sdkState !== 0) return;
+            sdkState = 1;
+            var done = function (ok) {
+                sdkState = ok ? 2 : 9;
+                var list = sdkCbs.slice(); sdkCbs.length = 0;
+                list.forEach(function (f) { f(ok); });
+            };
+            if (!document.getElementById('fb-root')) {
+                var r = document.createElement('div');
+                r.id = 'fb-root';
+                document.body.appendChild(r);
+            }
+            var s = document.createElement('script');
+            s.src = 'https://connect.facebook.net/en_US/sdk.js#xfbml=1&version=v21.0';
+            s.async = true;
+            document.body.appendChild(s);
+            var t0 = Date.now();
+            (function poll() {
+                if (window.FB && window.FB.XFBML && typeof window.FB.XFBML.parse === 'function') return done(true);
+                if (Date.now() - t0 > 8000) return done(false);
+                setTimeout(poll, 150);
+            })();
+        }
+
+        // মাপা উচ্চতার ক্যাশ (লিংক+প্রস্থ+show_text অনুযায়ী) + চলমান probe-এর তালিকা
+        var heightCache = {}, pendingProbes = {};
+        function measureKey(href, w, showText) { return href + '|' + w + '|' + (showText ? 1 : 0); }
+
+        function measuredHeight(href, w, showText, cb) {
+            var k = measureKey(href, w, showText);
+            if (heightCache[k] !== undefined) return cb(heightCache[k]);
+            if (pendingProbes[k]) { pendingProbes[k].push(cb); return; }
+            pendingProbes[k] = [cb];
+            ensureSdk(function (ok) {
+                if (!ok) return finishProbe(k, null);
+                // অফ-স্ক্রিন probe: fb-post রেন্ডার → plugin-এর resize মেসেজ শুনি
+                var host = document.createElement('div');
+                host.style.cssText = 'position:fixed;left:-9999px;top:0;width:' + w + 'px;pointer-events:none;';
+                var d = document.createElement('div');
+                d.className = 'fb-post';
+                d.setAttribute('data-href', href);
+                d.setAttribute('data-width', w);
+                d.setAttribute('data-show-text', showText ? 'true' : 'false');
+                host.appendChild(d);
+                document.body.appendChild(host);
+                var done = false;
+                function finish(h) {
+                    if (done) return;
+                    done = true;
+                    window.removeEventListener('message', onMsg);
+                    clearTimeout(timer);
+                    if (host.parentNode) host.parentNode.removeChild(host);
+                    if (h) heightCache[k] = h;
+                    finishProbe(k, h);
+                }
+                function onMsg(e) {
+                    if (e.origin !== 'https://www.facebook.com' || typeof e.data !== 'string') return;
+                    if (e.data.indexOf('type=resize') !== 0) return;
+                    var mw = (e.data.match(/(?:^|&)width=([0-9]+)/) || [])[1];
+                    var mh = (e.data.match(/(?:^|&)height=([0-9]+)/) || [])[1];
+                    if (mh && (!mw || parseInt(mw, 10) === w)) finish(parseInt(mh, 10));
+                }
+                var timer = setTimeout(function () { finish(null); }, 9000);
+                window.addEventListener('message', onMsg);
+                try { window.FB.XFBML.parse(host); } catch (e) { finish(null); }
+            });
+        }
+        function finishProbe(k, h) {
+            var list = pendingProbes[k] || [];
+            delete pendingProbes[k];
+            list.forEach(function (f) { try { f(h); } catch (e) {} });
+        }
+
+        // মাপা উচ্চতা পেলে: ইউজার নিজে উচ্চতা বদলাননি তো হালনাগাদ করে দিই
+        function applyMeasuredHeight(h, info, w, showText) {
+            if (heightTouched || !heightIn) return;
+            heightIn.value = h;
+            if (prevFrame) { // প্রিভিউ-ও মোটামুটি সেই অনুপাতে লম্বা করি
+                var ph = showText ? Math.round(h * 350 / w) : Math.round((h - 105) * 350 / w + 105);
+                prevFrame.style.height = Math.max(150, ph) + 'px';
+            }
+            setHint((info.mode === 'photo' ? 'Facebook ছবি পাওয়া গেছে (fbid: ' + info.fbid + ')' : 'Facebook পোস্ট-লিংক পাওয়া গেছে') +
+                ' — সঠিক উচ্চতা মেপে নেওয়া হয়েছে: ' + h + 'px ✓ ফাঁকা জায়গা ছাড়াই বসবে। "Embed Photo" চাপুন।');
+        }
+
+        var measureTimer = 0;
+        function scheduleMeasure(info, w, showText) {
+            clearTimeout(measureTimer);
+            measureTimer = setTimeout(function () {
+                measuredHeight(info.href, w, showText, function (h) {
+                    if (!h) return;
+                    var cur = parsePhoto(urlIn.value);
+                    if (cur && cur.href === info.href) applyMeasuredHeight(h, info, w, showText);
+                });
+            }, 450);
+        }
+
+        // ---- লিংক লেখার সাথে সাথেই চেক: ছবি পেলে আসল এমবেডটাই ছোট করে দেখায় ----
+        // (400ms debounce — টাইপ করার সময় প্রতিটা অক্ষরে আবার লোড হয় না)
+        function liveCheck() {
+            if (!urlIn || !hintEl) return;
+            clearTimeout(prevTimer);
+            var info = parsePhoto(urlIn.value);
+            if (info) {
+                // পোস্ট-কার্ড লিংকে টিক-বক্স অটো-টিক হয় (ইউজার হাত দিলে আর ছুঁই না)
+                if (!showTouched && showChk) showChk.checked = (info.mode === 'post');
+                var showText = !!(showChk && showChk.checked);
+                var w = targetWidth(sizeSel.value);
+                if (prevBox && prevFrame) {
+                    prevTimer = setTimeout(function () {
+                        prevFrame.src = buildSrc(info, 350, showText);
+                        prevFrame.style.height = '300px';
+                        prevBox.style.display = 'block';
+                    }, 400);
+                }
+                // SDK ব্লক থাকলে ফল্যাক: ~3:2 ছবির আন্দাজ + 105px হেডার/ফুটার
+                if (!heightTouched && heightIn) heightIn.value = info.height || (showText ? 700 : Math.round(0.62 * w + 105));
+                setHint(info.mode === 'photo'
+                    ? 'Facebook ছবি পাওয়া গেছে (fbid: ' + info.fbid + ') — সঠিক উচ্চতা মাপা হচ্ছে…'
+                    : 'Facebook পোস্ট-লিংক পাওয়া গেছে — সঠিক উচ্চতা মাপা হচ্ছে…');
+                scheduleMeasure(info, w, showText);
+            } else {
+                if (prevBox) prevBox.style.display = 'none';
+                setHint(urlIn.value.trim() ? 'লিংকটা বোঝা যায়নি — Facebook ছবির পুরো লিংক বা এমবেড কোড দিন (ভিডিও হলে ভিডিও বাটন ব্যবহার করুন)।' : defaultHint());
+            }
+        }
+
+        function doEmbed() {
+            if (!curEditor) { hide(); return; }
+            var info = parsePhoto(urlIn.value);
+            if (!info) {
+                setHint('লিংকটা বোঝা যায়নি — Facebook ছবির পুরো লিংক অথবা এমবেড কোড দিন।');
+                try { urlIn.focus(); } catch (e) {}
+                return;
+            }
+            var showText = !!(showChk && showChk.checked);
+            var w = targetWidth(sizeSel.value);
+            var k = measureKey(info.href, w, showText);
+            var hUse = heightTouched ? heightIn.value : (heightCache[k] !== undefined ? heightCache[k] : heightIn.value);
+            var html = buildHtml(info, sizeSel.value, hUse, showText);
+            try { curEditor.focus(); } catch (e) {} // focus না দিলে কার্সরের জায়গায় বসত না
+            curEditor.insertHtml(html);
+            urlIn.value = '';
+            hide();
+            // এখনো মাপা হয়নি? মেপে নিয়ে বসানো এমবেডটার iframe-এই ঠিক করে দিই —
+            // তার মানে দ্রুত ক্লিক করলেও ফাঁকা জায়গা থাকবে না
+            if (!heightTouched && heightCache[k] === undefined) {
+                var placed = null;
+                try {
+                    var nodes = curEditor.document.$.querySelectorAll('[data-fb-photo]');
+                    placed = nodes[nodes.length - 1] || null;
+                } catch (e) {}
+                if (placed) {
+                    measuredHeight(info.href, w, showText, function (mh) {
+                        if (!mh) return;
+                        try {
+                            var fr = placed.querySelector('iframe');
+                            if (fr) { fr.setAttribute('height', mh); fr.style.height = mh + 'px'; }
+                        } catch (e) {}
+                    });
+                }
+            }
+        }
+
+        function buildPanel() {
+            panel = document.createElement('div');
+            panel.id = 'fbPhotoPopup';
+            panel.style.cssText = 'position:fixed;z-index:99999;display:none;flex-direction:column;background:#fff;border:2px solid #1877f2;border-radius:10px;box-shadow:0 10px 32px rgba(0,0,0,.30);width:min(94vw,520px);overflow:hidden;';
+
+            // হেডার (Facebook-নীল) — ধরে টেনে সরানো যায়
+            headEl = document.createElement('div');
+            headEl.style.cssText = 'display:flex;align-items:center;gap:8px;padding:7px 10px;background:#1877f2;color:#fff;cursor:move;user-select:none;touch-action:none;';
+            headEl.innerHTML = '<span style="display:inline-block;width:16px;height:16px;background:#fff;color:#1877f2;border-radius:50%;font-family:Georgia,serif;font-style:italic;font-weight:700;font-size:12px;text-align:center;line-height:16px;flex:none;">f</span>' +
+                '<span style="font-size:13px;font-weight:700;flex:1;white-space:nowrap">Insert Facebook Photo</span>' +
+                '<i class="fas fa-grip" style="opacity:.65"></i>';
+            closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.title = 'বন্ধ করুন';
+            closeBtn.innerHTML = '<i class="fas fa-xmark"></i>';
+            closeBtn.style.cssText = 'border:0;background:rgba(255,255,255,.20);color:#fff;width:24px;height:24px;border-radius:6px;cursor:pointer;font-size:13px;line-height:1;';
+            closeBtn.addEventListener('click', function (e) { e.stopPropagation(); hide(); });
+            headEl.appendChild(closeBtn);
+            panel.appendChild(headEl);
+
+            var body = document.createElement('div');
+            body.style.cssText = 'padding:10px 12px;';
+
+            // লিংক ইনপুট + সাইজ ড্রপডাউন + উচ্চতা + Embed Photo বাটন
+            var row = document.createElement('div');
+            row.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;';
+
+            urlIn = document.createElement('input');
+            urlIn.type = 'text';
+            urlIn.placeholder = 'Facebook ছবির লিংক বা embed code দিন';
+            urlIn.style.cssText = 'flex:1;min-width:180px;padding:7px 10px;border:1px solid #ccc;background:#fff;color:#222;border-radius:6px;font-size:13px;outline:none;';
+            urlIn.addEventListener('input', liveCheck);
+            urlIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); doEmbed(); } });
+            row.appendChild(urlIn);
+
+            sizeSel = document.createElement('select');
+            sizeSel.title = 'ছবির সাইজ (প্রস্থ)';
+            sizeSel.style.cssText = 'padding:7px 6px;border:1px solid #ccc;background:#fff;color:#222;border-radius:6px;font-size:12px;cursor:pointer;';
+            [['auto','অটো (560px)'],['full','ফুল-প্রস্থ (100%)'],['480','ছোট (480px)'],['640','মাঝারি (640px)'],['750','বড় (750px)']].forEach(function (o) {
+                var op = document.createElement('option');
+                op.value = o[0];
+                op.textContent = o[1];
+                sizeSel.appendChild(op);
+            });
+            sizeSel.addEventListener('change', liveCheck); // সাইজ বদলালে নতুন প্রস্থে মাপি
+            row.appendChild(sizeSel);
+
+            heightIn = document.createElement('input');
+            heightIn.type = 'number';
+            heightIn.min = '100';
+            heightIn.max = '4000';
+            heightIn.value = '620';
+            heightIn.title = 'এমবেডের উচ্চতা (px) — সাধারণত অটো-মাপা হয়; নিজে বদলালে সেটাই চলবে';
+            heightIn.style.cssText = 'width:64px;padding:7px 6px;border:1px solid #ccc;background:#fff;color:#222;border-radius:6px;font-size:12px;';
+            heightIn.addEventListener('input', function () { heightTouched = true; });
+            row.appendChild(heightIn);
+
+            embedBtn = document.createElement('button');
+            embedBtn.type = 'button';
+            embedBtn.textContent = 'Embed Photo';
+            embedBtn.style.cssText = 'background:#1877f2;color:#fff;border:0;border-radius:6px;padding:7px 14px;font-weight:700;font-size:13px;cursor:pointer;white-space:nowrap;';
+            embedBtn.addEventListener('click', doEmbed);
+            row.appendChild(embedBtn);
+
+            body.appendChild(row);
+
+            // "ক্যাপশনসহ পুরো পোস্ট" টিক-বক্স (post.php-র show_text)
+            var showRow = document.createElement('div');
+            showRow.style.cssText = 'margin-top:6px;display:flex;align-items:center;gap:6px;';
+            showChk = document.createElement('input');
+            showChk.type = 'checkbox';
+            showChk.id = 'fbPhotoShowText';
+            showChk.style.cssText = 'accent-color:#1877f2;cursor:pointer;width:auto;margin:0;';
+            var showLbl = document.createElement('label');
+            showLbl.htmlFor = 'fbPhotoShowText';
+            showLbl.textContent = 'ক্যাপশনসহ পুরো পোস্ট-কার্ড (না দিলে শুধু ছবি)';
+            showLbl.style.cssText = 'font-size:12px;color:#333;cursor:pointer;user-select:none;';
+            showChk.addEventListener('change', function () { showTouched = true; liveCheck(); });
+            showRow.appendChild(showChk);
+            showRow.appendChild(showLbl);
+            body.appendChild(showRow);
+
+            // লাইভ প্রিভিউ — আসল এমবেডটাই ছোট করে দেখায় (যেমনটা সাইটে বসবে)
+            prevBox = document.createElement('div');
+            prevBox.style.cssText = 'display:none;margin-top:8px;';
+            prevFrame = document.createElement('iframe');
+            prevFrame.setAttribute('style', 'width:100%;max-width:350px;height:300px;border:1px solid #eee;border-radius:6px;display:block;margin:0 auto;background:#fff;');
+            prevFrame.setAttribute('scrolling', 'no');
+            prevFrame.setAttribute('frameborder', '0');
+            prevFrame.setAttribute('allowfullscreen', '');
+            prevBox.appendChild(prevFrame);
+            body.appendChild(prevBox);
+
+            panel.appendChild(body);
+
+            hintEl = document.createElement('div');
+            hintEl.style.cssText = 'padding:0 12px 9px;font-size:11px;color:#666;line-height:1.5;';
+            panel.appendChild(hintEl);
+
+            document.body.appendChild(panel);
+            makeDraggable();
+            setHint(defaultHint());
+        }
+
+        function position() {
+            if (!panel || panel.style.display === 'none') return;
+            var pw = panel.offsetWidth, ph = panel.offsetHeight;
+            if (moved) { // টেনে সরানো হয়ে থাকলে জায়গাটাই রাখি, শুধু স্ক্রিনের ভেতরে রাখি
+                var L = parseInt(panel.style.left, 10) || 0, T = parseInt(panel.style.top, 10) || 0;
+                panel.style.left = Math.max(6, Math.min(L, window.innerWidth - pw - 6)) + 'px';
+                panel.style.top = Math.max(6, Math.min(T, window.innerHeight - ph - 6)) + 'px';
+                return;
+            }
+            // প্যানেল এডিটরের উপরেই বসে (টুলবারের নিচে, মাঝ বরাবর)
+            var er = null;
+            try { if (curEditor && curEditor.container && curEditor.container.$) er = curEditor.container.$.getBoundingClientRect(); } catch (e) {}
+            var left, top;
+            if (er && er.height > 0) {
+                left = er.left + Math.max(10, (er.width - pw) / 2);
+                top = er.top + 84; // টুলবার (২ সারি) পেরিয়ে এডিটিং এরিয়ার উপরে
+            } else {
+                left = (window.innerWidth - pw) / 2;
+                top = Math.max(10, window.innerHeight * 0.15);
+            }
+            left = Math.max(6, Math.min(left, window.innerWidth - pw - 6));
+            top = Math.max(6, Math.min(top, window.innerHeight - ph - 6));
+            panel.style.left = Math.round(left) + 'px';
+            panel.style.top = Math.round(top) + 'px';
+        }
+
+        // এডিটরের iframe-এর ভেতরে ফোকাস থাকলেও Esc কাজ করবে — iframe-এর key event
+        // মূল document-এ পৌঁছায় না, তাই ভেতরের document-এও আলাদা listener দরকার
+        function bindDoc(doc) {
+            if (!doc || !doc.addEventListener || doc.__fbEscBound) return;
+            doc.__fbEscBound = 1;
+            doc.addEventListener('keydown', function (e) {
+                if (e.key === 'Escape') hide();
+            }, true);
+        }
+
+        function show(editor) {
+            if (!panel) buildPanel();
+            curEditor = editor || (typeof CKEDITOR !== 'undefined' && CKEDITOR.instances && CKEDITOR.instances.editor1) || null;
+            try { if (curEditor && curEditor.document && curEditor.document.$) bindDoc(curEditor.document.$); } catch (e) {}
+            heightTouched = false;
+            showTouched = false;
+            if (showChk) showChk.checked = false;
+            if (heightIn) heightIn.value = '620';
+            panel.style.display = 'flex';
+            position();
+            liveCheck(); // ইনপুটে আগের লিংক থাকলে তার প্রিভিউ/হিন্ট ফিরিয়ে আনে
+            try { urlIn.focus(); urlIn.select(); } catch (e) {}
+        }
+
+        function hide() {
+            if (panel) panel.style.display = 'none';
+        }
+
+        // হেডার ধরে টেনে সরানো যায় (মাউস + টাচ)
+        function makeDraggable() {
+            var dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+            function start(x, y) {
+                dragging = true; sx = x; sy = y;
+                var pr = panel.getBoundingClientRect();
+                ox = pr.left; oy = pr.top;
+            }
+            function move(x, y) {
+                if (!dragging) return;
+                moved = true;
+                panel.style.left = (ox + x - sx) + 'px';
+                panel.style.top = (oy + y - sy) + 'px';
+            }
+            headEl.addEventListener('mousedown', function (e) {
+                if (closeBtn.contains(e.target)) return;
+                start(e.clientX, e.clientY);
+                e.preventDefault();
+            });
+            document.addEventListener('mousemove', function (e) { move(e.clientX, e.clientY); });
+            document.addEventListener('mouseup', function () { dragging = false; });
+            headEl.addEventListener('touchstart', function (e) {
+                var t = e.touches[0];
+                start(t.clientX, t.clientY);
+            }, { passive: true });
+            document.addEventListener('touchmove', function (e) {
+                if (!dragging) return;
+                var t = e.touches[0];
+                move(t.clientX, t.clientY);
+            }, { passive: true });
+            document.addEventListener('touchend', function () { dragging = false; });
+        }
+
+        // প্যানেলের বাইরে ক্লিক বা Esc চাপলে বন্ধ হবে
+        document.addEventListener('mousedown', function (e) {
+            if (!panel || panel.style.display === 'none') return;
+            if (panel.contains(e.target)) return;
+            hide();
+        }, true);
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape' && panel && panel.style.display !== 'none') hide();
+        }, true);
+        window.addEventListener('resize', position);
+
+        return { show: show, hide: hide };
+    })();
+
+
+    // ============================================================
     // ★ QUICK CONVERT PLUGIN (v14) — "এক ক্লিকে ভাষা বদল" বাটন (সবুজ)।
     // লেখা সিলেক্ট করে চাপলেই প্যানেল ছাড়া এডিটরে সরাসরি বদলে যায় —
     // কোন দিকে বদলাবে লেখাটা দেখে নিজেই ঠিক করে (বিস্তারিত নিচের
@@ -1209,12 +1778,13 @@ if (typeof CKEDITOR !== 'undefined') {
         //   templates        -> pre-defined content templates
         //   preview,print    -> preview & print current content
         //   langquick       -> "one-click language convert" toolbar button (no popup panel)
+        //   fbphoto         -> "Insert Facebook Photo" toolbar button (FB photo embed panel)
         //   pastefromword    -> cleaned paste from Microsoft Word
         //   NOTE: the 'iframe' plugin is deliberately NOT loaded — its dialog round-trip rewrites every
         //   inserted <iframe>: it strips the style attribute (embeds lose their width/height -> tiny
         //   players) and adds sandbox="" (blocks the player JS, so embedded videos cannot play).
         //   Without the plugin, iframes inserted via the URL inputs stay exactly as generated.
-        extraPlugins: 'justify,colorbutton,font,emoji,uploadimage,copyformatting,codesnippet,mathjax,magicline,autogrow,tableresize,tableselection,tabletools,sourcedialog,colordialog,a11yhelp,liststyle,placeholder,templates,preview,print,pastefromword,computerupload,pdfupload,ytvideo,langquick',
+        extraPlugins: 'justify,colorbutton,font,emoji,uploadimage,copyformatting,codesnippet,mathjax,magicline,autogrow,tableresize,tableselection,tabletools,sourcedialog,colordialog,a11yhelp,liststyle,placeholder,templates,preview,print,pastefromword,computerupload,pdfupload,ytvideo,fbphoto,langquick',
         // ACF fully disabled: admin-trusted content must be saved exactly as inserted.
         // (CKEditor's default content filter was silently stripping style properties — width:100%,
         //  max-width, margin, border, position... — from embedded <iframe>/<div> markup, shrinking
@@ -1235,8 +1805,9 @@ if (typeof CKEDITOR !== 'undefined') {
             //   data: URI PDF খুলতে দেয় না), তাই ckeditor_upload.php NA thakle
             //   ক্লিক করলে alert-এ বলা হবে ফাইলটা কোথায় রাখতে হবে।
             // ★ YtVideo — "Insert YouTube Video" প্যানেল খোলে (লিংক + সাইজ দিয়ে ভিডিও বসানো যায়)।
+            // ★ FbPhoto — "Insert Facebook Photo" প্যানেল খোলে (Facebook ছবির লিংক/এমবেড কোড দিয়ে ছবি বসানো যায়)।
             // ★ LangQuick — "এক ক্লিকে ভাষা বদল": সিলেক্ট করা লেখা প্যানেল ছাড়াই সরাসরি বদলে যায় (বাংলিশ→বাংলা / ইংরেজি→বাংলা / বাংলা→ইংরেজি — দিক লেখা দেখে নিজে ঠিক হয়)।
-            { name: 'insert', items: ['Image','ComputerUpload','PdfUpload','YtVideo','LangQuick','Flash','Table','HorizontalRule','Smiley','EmojiPanel','SpecialChar','PageBreak','CodeSnippet','Mathjax','Placeholder'] },
+            { name: 'insert', items: ['Image','ComputerUpload','PdfUpload','YtVideo','FbPhoto','LangQuick','Flash','Table','HorizontalRule','Smiley','EmojiPanel','SpecialChar','PageBreak','CodeSnippet','Mathjax','Placeholder'] },
             '/',
             { name: 'styles', items: ['Styles','Format','Font','FontSize'] },
             { name: 'colors', items: ['TextColor','BGColor','Colordialog'] },
@@ -2602,6 +3173,34 @@ window.__igRepairDoc = function(doc) {
             if (st.indexOf('max-width') === -1) { f.setAttribute('style', 'border:none;overflow:hidden;width:100%;height:400px;max-width:560px;display:block;margin:auto;' + st); needReload = true; }
         }
         if (needReload) { try { f.src = f.src; } catch (e) {} }
+    }
+    // ★ v4 gap-fix — Facebook ছবির এমবেডের চারপাশের বাড়তি ফাঁকা জায়গা মুছে দেয়:
+    //   পুরনো wrapper-এর margin:15px → 0 করা হয় আর ছবির ঠিক আগের/পরের ফাঁকা
+    //   লাইন (<p>&nbsp;</p> / <p><br></p>) মুছে যায় — পুরনো আর্টিকেল এডিটরে
+    //   খুললেই গ্যাপ চলে যায়, একবার সেভ করলে সাইটেও ঠিক থাকে।
+    function __igBlankPara(el) {
+        if (!el || el.nodeType !== 1 || !/^p$/i.test(el.nodeName)) return false;
+        try { if (el.querySelector('img,iframe,table,ul,ol,video,object')) return false; } catch (e) {}
+        return !String(el.textContent || '').replace(/\s|\u00a0/g, '');
+    }
+    function __igTrimBlanks(anchor, dirNext) {
+        var n = dirNext ? anchor.nextSibling : anchor.previousSibling;
+        while (n) {
+            if (n.nodeType === 3 && !String(n.nodeValue || '').replace(/\s|\u00a0/g, '')) { n = dirNext ? n.nextSibling : n.previousSibling; continue; }
+            if (__igBlankPara(n)) { var keep = dirNext ? n.nextSibling : n.previousSibling; if (n.parentNode) n.parentNode.removeChild(n); n = keep; continue; }
+            break;
+        }
+    }
+    var fbw = doc.querySelectorAll('[data-fb-photo]');
+    for (var gi = 0; gi < fbw.length; gi++) {
+        var gwrap = fbw[gi];
+        var gst = String(gwrap.getAttribute('style') || '');
+        if (gst.indexOf('15px') !== -1) {
+            gst = gst.replace(/margin\s*:\s*15px\s+auto/i, 'margin: 0 auto').replace(/margin\s*:\s*15px\s*0/i, 'margin: 0');
+            gwrap.setAttribute('style', gst);
+        }
+        __igTrimBlanks(gwrap, true);
+        __igTrimBlanks(gwrap, false);
     }
 };
 window.__igFitDoc = function(doc) {

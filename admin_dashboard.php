@@ -3527,6 +3527,17 @@ if (!empty($allSubcategories)) { foreach ($allSubcategories as $msCid => $msSubs
                ' allowfullscreen="true" allow="autoplay; clipboard-write; encrypted-media; picture-in-picture; web-share"' +
                ' title="Facebook video" loading="lazy"></iframe>';
     }
+    /* ★ v2: ছবি/সাধারণ পোস্টের জন্য অফিসিয়াল Embedded Post iframe
+       (photo.php?fbid=… লিংকে কোনো ভিডিও ID থাকে না — এগুলো plugins/post.php দিয়ে এমবেড হয়) */
+    function postIframe(href, w, h) {
+        w = w || 560; h = h || 740;
+        return '<iframe src="https://www.facebook.com/plugins/post.php?href=' + encodeURIComponent(href) +
+               '&width=' + w + '&show_text=true&height=' + h +
+               '" width="' + w + '" height="' + h +
+               '" style="border:none;overflow:hidden;max-width:100%" scrolling="no" frameborder="0"' +
+               ' allowfullscreen="true" allow="autoplay; clipboard-write; encrypted-media; picture-in-picture; web-share"' +
+               ' title="Facebook photo post" loading="lazy"></iframe>';
+    }
     function csrf() {
         var el = document.querySelector('input[name="csrf_token"]');
         return el ? el.value : '';
@@ -3534,20 +3545,42 @@ if (!empty($allSubcategories)) { foreach ($allSubcategories as $msCid => $msSubs
     function viaServer(u) {
         return fetch('fb_resolve.php?url=' + encodeURIComponent(u) + '&t=' + encodeURIComponent(csrf()),
                      { credentials: 'same-origin' })
-            .then(function (r) { return r.json(); })
+            .catch(function () { throw new Error('noserver'); })               /* network down / DNS */
+            .then(function (r) {
+                return r.json().catch(function () { throw new Error('noserver'); }); /* 404 HTML or PHP fatal → not JSON */
+            })
             .then(function (d) {
-                if (d && d.ok && d.iframe) return d.iframe;
-                throw new Error('resolve');
+                if (d && d.ok && d.iframe) return d;
+                var e = new Error((d && d.reason) || 'resolve');   /* keep the server's reason … */
+                e.server = d || null;                              /* … and its full payload */
+                throw e;
             });
     }
     function shortLinkError() {
-        return '<b>এই লিংকটি এমবেড করা গেল না।</b> fb.watch বা share লিংক সরাসরি এমবেড করা যায় না — ' +
+        return '<b>লিংকটি এমবেড করা গেল না — শর্ট লিংকটি রিজলভ হয়নি।</b> ' +
                'ভিডিওটি খুলে ব্রাউজারের অ্যাড্রেস বার থেকে পুরো লিংক কপি করুন ' +
-               '(facebook.com/watch?v=… বা facebook.com/পেজ-নাম/videos/…)। ' +
-               'ভিডিওটি Public কিনা নিশ্চিত করুন।<br>' +
-               '<span style="font-size:11px">Couldn\'t embed this link: fb.watch / share links can\'t be embedded directly. ' +
-               'Open the video on facebook.com, copy the full URL from the address bar and paste it here. ' +
-               'Also make sure the video is Public — private, restricted or deleted videos can never be embedded.</span>';
+               '(facebook.com/watch?v=…, facebook.com/পেজ-নাম/videos/…, অথবা ছবির জন্য photo.php?fbid=…)। ' +
+               'লিংকটি Public কিনা নিশ্চিত করুন — Private পোস্ট কখনোই এমবেড হয় না।<br>' +
+               '<span style="font-size:11px">The short link could not be resolved to a full URL. ' +
+               'Open it on facebook.com, copy the full URL from the address bar and paste it here. ' +
+               'Also make sure it is Public — private, restricted or deleted items can never be embedded.</span>';
+    }
+    /* ★ v3: সার্ভার-রিপোর্ট করা কারণ অনুযায়ী নির্দিষ্ট বার্তা — generic
+       "fb.watch লিংক এমবেড হয় না" আর সব ক্ষেত্রে দেখাবে না; যা ঘটেছে সেটাই বলবে। */
+    function specificError(err) {
+        var d = err && err.server;
+        if (d && (d.msg_bn || d.msg_en)) {
+            return '<b>' + (d.msg_bn || '') + '</b>' +
+                   (d.msg_en ? '<br><span style="font-size:11px">' + d.msg_en + '</span>' : '');
+        }
+        if (err && err.message === 'noserver') {
+            return '<b>fb_resolve.php-এ পৌঁছানো যায়নি।</b> ' +
+                   'শর্ট লিংক (fb.watch / share) রিজলভ করার সার্ভার-ফাইলটি admin_dashboard.php-এর পাশে ' +
+                   'একই ফোল্ডারে আছে কিনা দেখুন — না থাকলে আপলোড করুন; থাকলেও এরর দিচ্ছে কিনা দেখুন।<br>' +
+                   '<span style="font-size:11px">The resolver endpoint did not answer: make sure fb_resolve.php is uploaded ' +
+                   'next to admin_dashboard.php; if it is, check the PHP error log — it may be crashing.</span>';
+        }
+        return shortLinkError();
     }
     function fbNormalize(raw) {
         raw = (raw || '').trim();
@@ -3556,9 +3589,11 @@ if (!empty($allSubcategories)) { foreach ($allSubcategories as $msCid => $msSubs
         if (isEmbedCode) {
             var m = raw.match(/(?:data-href|href|src)\s*=\s*["\']([^"\']+)["\']/i);
             if (!m) return Promise.resolve(raw); /* unrelated embed code — leave untouched */
-            url = m[1];
+            url = m[1].replace(/&amp;/gi, '&'); /* ★ v2: HTML-কোড থেকে কপি করলে attr-এ &amp; থাকে */
             var ph = url.match(/plugins\/video\.php\?[^"\']*?href=([^&"']+)/);
+            var pp = url.match(/plugins\/post\.php\?[^"\']*?href=([^&"']+)/); /* ★ v2: পোস্ট/ছবি এমবেড */
             if (ph) { try { url = decodeURIComponent(ph[1]); } catch (e) {} }
+            else if (pp) { try { url = decodeURIComponent(pp[1]); } catch (e) {} }
         }
         if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
         if (!/facebook\.com|fb\.watch/i.test(url)) return Promise.resolve(raw); /* IG / Twitter — not ours */
@@ -3567,8 +3602,33 @@ if (!empty($allSubcategories)) { foreach ($allSubcategories as $msCid => $msSubs
         try { decoded = decodeURIComponent(url); } catch (e) {}
         var id = vidOf(url) || vidOf(decoded);
         if (id) return Promise.resolve(iframeFor(canonicalFor(url, id)));
-        /* no numeric ID (fb.watch, /share/v/, story.php, login link) — resolve server-side */
-        return viaServer(url).catch(function () { throw new Error('shortlink'); });
+        /* ★ v3: ছবি / পোস্ট / পেজ-পোস্ট / শর্ট-লিংক — সবই এখন আগে সার্ভারে
+           (fb_resolve.php) যায়: সার্ভার redirect ফলো করে ক্যানোনিকাল ঠিক করে
+           এবং plugin endpoint দিয়ে Public কিনা আগেই ধরে ফেলে। সার্ভারে পৌঁছানোই
+           গেল না (fb_resolve.php আপলোড হয়নি / ক্র্যাশ করছে) — শুধু তখনই
+           আগের v2-এর মতো ক্লায়েন্ট-সাইডেই এমবেড বানিয়ে দেওয়া হয়। */
+        function localFallback(origErr) {
+            var fb = (url.match(/[?&]fbid=(\d{6,})/) || [])[1] ||
+                     (decoded.match(/[?&]fbid=(\d{6,})/) || [])[1];
+            if (fb) {
+                var pu = /\/photo\.php/i.test(url) ? cleanUrl(url)
+                       : 'https://www.facebook.com/photo.php?fbid=' + fb +
+                         (url.match(/[?&]set=([^&"']+)/) ? '&set=' + url.match(/[?&]set=([^&"']+)/)[1] : '') +
+                         '&type=3';
+                return postIframe(pu);
+            }
+            if (/\/(posts|photos|permalink\.php|story\.php)\b/.test(decoded) &&
+                (decoded.match(/[?&](story_fbid|id)=(\d{6,})/) || decoded.match(/\/(?:posts|photos)\/(?:[^\/\s"']+\/)?(\d{6,})/))) {
+                return postIframe(cleanUrl(url));
+            }
+            var e = new Error('shortlink');
+            e.cause = origErr;            /* আসল কারণ (প্রায়ই noserver) হারাবে না */
+            throw e;
+        }
+        return viaServer(url).catch(function (err) {
+            if (err && err.message === 'noserver') return localFallback(err);
+            throw err;
+        });
     }
 
     function intercept(e) {
@@ -3578,24 +3638,29 @@ if (!empty($allSubcategories)) { foreach ($allSubcategories as $msCid => $msSubs
         if (!isBtn && !isEnter) return;
         var v = (input.value || '').trim();
         if (!v) return; /* empty — let the original handler show its own message */
-        if (!/facebook\.com|fb\.watch|plugins\/video\.php|class=["\']fb-video/i.test(v)) return; /* IG / Twitter / other */
+        if (!/facebook\.com|fb\.watch|plugins\/(video|post)\.php|class=["\']fb-(video|post)|photo\.php\?fbid=|\?fbid=/i.test(v)) return; /* IG / Twitter / other */
         e.preventDefault();
         e.stopImmediatePropagation();
         if (busy) return;
         busy = true;
         hint('লিংক প্রসেস হচ্ছে… / Processing link…');
         fbNormalize(v).then(function (fixed) {
-            input.value = fixed;
-            hint('Facebook ভিডিওর এমবেড কোড তৈরি হয়েছে — এডিটরে বসানো হচ্ছে…', false);
+            /* fbNormalize এখন কখনো iframe-হটস্ট্রিং, কখনো সার্ভারের সম্পূর্ণ {ok,iframe}
+               অবজেক্ট ফেরত দিতে পারে (viaServer পথ) — দুটোই সামলাই */
+            var html = (fixed && typeof fixed === 'object' && fixed.iframe) ? fixed.iframe : fixed;
+            input.value = html;
+            hint(/plugins\/post\.php/.test(html)
+                 ? 'Facebook ছবি/পোস্টের এমবেড তৈরি হয়েছে — এডিটরে বসানো হচ্ছে…'
+                 : 'Facebook ভিডিওর এমবেড কোড তৈরি হয়েছে — এডিটরে বসানো হচ্ছে…', false);
             if (typeof window.insertSocialVideoToEditor === 'function') {
                 window.insertSocialVideoToEditor();
             } else {
                 hint('এমবেড কোড তৈরি হয়েছে — এটি কপি করে এডিটরে পেস্ট করুন। / Embed code ready — paste it into the editor.', false);
             }
             busy = false;
-        }).catch(function () {
+        }).catch(function (err) {
             busy = false;
-            hint(shortLinkError(), true);
+            hint(specificError(err), true);
         });
     }
     /* capture phase on document: runs BEFORE the inline onclick attribute handler,
@@ -3606,6 +3671,78 @@ if (!empty($allSubcategories)) { foreach ($allSubcategories as $msCid => $msSubs
     /* exposed for debugging / automated tests */
     window.__fbNormalize = fbNormalize;
 })();
+</script>
+<script>
+/* ★ v2: এডিটরে সোশ্যাল এমবেড বসানোর মূল ফাংশন — আগে এটির শুধু নামই ছিল
+   (onclick="insertSocialVideoToEditor()"), define করা ছিল না বলে বাটনে ক্লিকে
+   "insertSocialVideoToEditor is not defined" এরর আসত। কার্সর যেখানে আছে সেখানেই
+   বসায়: CKEditor 4 → insertHtml, CKEditor 5 → model.insertContent, নয়তো #editor1
+   textarea-র কার্সর অবস্থানে। */
+window.insertSocialVideoToEditor = function () {
+    var input = document.getElementById('socialVideoUrlInput');
+    var v = input ? (input.value || '').trim() : '';
+    var group = input ? input.closest('.form-group') : null;
+    var hintEl = group ? group.querySelector('.form-hint') : null;
+    function feedback(msg, bad) {
+        if (!hintEl) { alert(msg.replace(/<[^>]*>/g, '')); return; }
+        hintEl.innerHTML = msg;
+        hintEl.style.color = bad ? '#dc2626' : 'var(--green)';
+    }
+    if (!v) {
+        feedback('⚠️ আগে উপরের ঘরে ভিডিও/পোস্টের লিংক বা এমবেড কোড দিন। / Paste a link or embed code first.', true);
+        return;
+    }
+    var wrapped = /^\s*<(iframe|div|blockquote|video)\b/i.test(v)
+        ? v
+        : '<div style="text-align:center">' + v + '</div>';
+
+    /* 1) CKEditor 4 */
+    try {
+        if (window.CKEDITOR && CKEDITOR.instances) {
+            for (var k in CKEDITOR.instances) {
+                var cke = CKEDITOR.instances[k];
+                if (cke && typeof cke.insertHtml === 'function') {
+                    cke.focus();
+                    cke.insertHtml(wrapped);
+                    if (input) input.value = '';
+                    feedback('✔ এমবেড কার্সরের অবস্থানে বসে গেছে। / Embed inserted at the cursor.');
+                    return;
+                }
+            }
+        }
+    } catch (e) {}
+
+    /* 2) CKEditor 5 */
+    try {
+        var ed5 = window.editor || (window.editors ? (function(){ for (var x in window.editors) return window.editors[x]; })() : null);
+        if (ed5 && ed5.model && ed5.data) {
+            ed5.editing.view.focus();
+            try {
+                var viewFrag = ed5.data.processor.toView(wrapped);
+                var modelFrag = ed5.data.toModel(viewFrag);
+                ed5.model.insertContent(modelFrag);
+            } catch (e2) {
+                ed5.setData(ed5.getData() + wrapped);
+            }
+            if (input) input.value = '';
+            feedback('✔ এমবেড কার্সরের অবস্থানে বসে গেছে। / Embed inserted at the cursor.');
+            return;
+        }
+    } catch (e3) {}
+
+    /* 3) textarea #editor1 — কার্সর অবস্থানে (selectionStart) বসাই */
+    var ta = document.getElementById('editor1');
+    if (ta) {
+        var pos = ta.selectionStart == null ? ta.value.length : ta.selectionStart;
+        ta.value = ta.value.slice(0, pos) + wrapped + ta.value.slice(ta.selectionEnd == null ? pos : ta.selectionEnd);
+        ta.focus();
+        if (ta.setSelectionRange) ta.setSelectionRange(pos + wrapped.length, pos + wrapped.length);
+        if (input) input.value = '';
+        feedback('✔ এমবেড বসে গেছে। / Embed inserted.');
+        return;
+    }
+    feedback('✖ এডিটর খুঁজে পাওয়া যায়নি — Content ঘরটি লোড হয়েছে কিনা দেখুন। / Editor not found.', true);
+};
 </script>
 
 <div class="form-group"><label class="form-label">Content <span style="color:var(--accent)">*</span></label><textarea name="content" id="editor1" rows="12" class="form-input" style="height:400px" required><?= htmlspecialchars($fD["content"]) ?></textarea></div>

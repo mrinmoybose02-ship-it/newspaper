@@ -332,6 +332,52 @@ if (!function_exists('en_label')) {
 }
 
 /**
+ * ★ tr_fix_en(): post-translation corrections for Google Translate mistakes.
+ *   Google renders Bengali "কনকনে" as the region name "Konkan" (e.g.
+ *   "দেশজুড়ে কনকনে শীত" → "Konkan is winter across the country"), but
+ *   "কনকনে" means biting/bitter cold. This runs AFTER machine translation,
+ *   in every translation path (bn_to_en, prewarm, client-side JS fallback),
+ *   so cached files corrected too — old cache files with "Konkan" stay valid
+ *   because the fix is applied at output time, not cache-write time.
+ *   Note: real uses of the Konkan region (e.g. "কোঙ্কণ উপকূল" → "Konkan
+ *   Coast") use the different Bengali spelling কোঙ্কণ, so those are untouched.
+ */
+if (!function_exists('tr_fix_en')) {
+    function tr_fix_en($text) {
+        if ($text === null || $text === '') return $text;
+        $text = (string)$text;
+        // Real-region guard: "Konkan Coast / region / railway / district ..."
+        // refers to the actual place (Bengali কোঙ্কণ উপকূল) — leave those
+        // untouched. Only a bare "Konkan" (from কনকনে) becomes "bitter cold".
+        if (preg_match('/Konkan\s+(?:Coast|coast|Region|region|railway|Railway|district|District|area|Area|belt|Belt)/u', $text)) {
+            return $text;
+        }
+        // \bKonkan\b anywhere else (any word order: "Konkan winter",
+        // "in Konkan", "Konkan cyclone", sentence-initial ...) produced from
+        // কনকনে → "bitter cold". Case preserved: sentence-start "Konkan"
+        // becomes "Bitter cold" so headlines read naturally.
+        if (preg_match('/\bKonkan\b/u', $text)) {
+            $text = preg_replace_callback(
+                '/\bKonkan\b/u',
+                function ($m) { return 'bitter cold'; },
+                $text
+            );
+            // Re-capitalise the very first letter if it now starts the sentence
+            $text = preg_replace_callback(
+                '/^(\p{Ll})/u',
+                function ($m) { return mb_strtoupper($m[1], 'UTF-8'); },
+                $text
+            );
+        }
+        // Article fixes for the common patterns Google produces
+        $text = preg_replace('/\bthe bitter cold winter\b/u', 'the bitter-cold winter', $text);
+        $text = preg_replace('/\bis winter\b/u', 'is in the grip of winter', $text);
+        $text = preg_replace('/\bin the bitter cold winter\b/u', 'in the bitter-cold winter', $text);
+        return $text;
+    }
+}
+
+/**
  * ★ Translate Bengali plain-text → English using Google Translate's free
  *   /translate_a/single endpoint (no API key needed).
  *   - Cached for 30 days in /cache_tr/ (file per hash)
@@ -352,7 +398,13 @@ if (!function_exists('bn_to_en')) {
         $cacheFile = $cacheDir . '/' . $cacheKey . '.txt';
         if (file_exists($cacheFile) && (time() - filemtime($cacheFile) < 86400 * 30)) {
             $cached = @file_get_contents($cacheFile);
-            if ($cached !== false && $cached !== '') return $cached;
+            // ★ Apply post-translation corrections to cached results too —
+            //   cache files written before the Konkan fix exist contain the
+            //   mistranslation and would otherwise bypass tr_fix_en().
+            if ($cached !== false && $cached !== '') {
+                if (function_exists('tr_fix_en')) $cached = tr_fix_en($cached);
+                return $cached;
+            }
         }
 
         // ===== Chunk long text at sentence boundaries (~1500 chars max per request) =====
@@ -403,6 +455,15 @@ if (!function_exists('bn_to_en')) {
                 'https://translate.googleapis.com/translate_a/single',
                 'https://translate.google.com/translate_a/single',
             ];
+            // ★ v7.27: after a Google 429 (rate limit), pause ALL server-side
+            // translation for 60s (marker file). Hammering while blocked only
+            // extends the ban and wastes the render-time budget; the browser
+            // fallback retries from the visitor's IP, which is usually fine.
+            $__trBlocked = @file_get_contents(__DIR__ . '/cache_tr/_429_until');
+            if ($__trBlocked !== false && (int)$__trBlocked > time()) {
+                $translated .= $chunk . ' ';
+                continue;
+            }
             $__trData = null;
             foreach ($__trHosts as $__trHost) {
                 $url = $__trHost . '?client=gtx&sl=bn&tl=en&dt=t&q=' . rawurlencode($chunk);
@@ -430,6 +491,12 @@ if (!function_exists('bn_to_en')) {
                     $resp = null;
                 } catch (\Throwable $e) {
                     $resp = null;
+                }
+                // ★ v7.27: record rate-limit hits so the whole page stops trying
+                if ($code === 429) {
+                    @file_put_contents(__DIR__ . '/cache_tr/_429_until', time() + 60, LOCK_EX);
+                    $__trData = null;
+                    break;
                 }
                 if ($code === 200 && !empty($resp)) {
                     $d = json_decode($resp, true);
@@ -460,6 +527,9 @@ if (!function_exists('bn_to_en')) {
 
         $translated = trim($translated);
         if ($translated === '') return $text;  // nothing translated; return original
+
+        // ★ Apply post-translation corrections (Konkan → bitter cold etc.)
+        $translated = tr_fix_en($translated);
 
         // ===== Save to cache =====
         @file_put_contents($cacheFile, $translated, LOCK_EX);
@@ -563,6 +633,12 @@ if (!function_exists('prewarm_translations_parallel')) {
 
         if (empty($unique)) return;
 
+        // ★ v7.27: skip prewarming entirely while rate-limited (429 marker).
+        // Prewarm fires 5+ parallel requests at Google; during a rate-limit
+        // ban they all fail AND extend the ban. Wait out the cooldown.
+        $__trBlocked = @file_get_contents($cacheDir . '/_429_until');
+        if ($__trBlocked !== false && (int)$__trBlocked > time()) return;
+
         // ★ Wrap entire multi-cURL in try-catch to prevent any fatal error
         try {
             $mh = @curl_multi_init();
@@ -613,6 +689,11 @@ if (!function_exists('prewarm_translations_parallel')) {
                 $resp = @curl_multi_getcontent($h['handle']);
                 $code = @curl_getinfo($h['handle'], CURLINFO_HTTP_CODE);
                 @curl_multi_remove_handle($mh, $h['handle']);
+                // ★ v7.27: a 429 anywhere in the batch → stop, start cooldown
+                if ($code === 429) {
+                    @file_put_contents($cacheDir . '/_429_until', time() + 60, LOCK_EX);
+                    continue;
+                }
                 if ($code !== 200 || empty($resp)) continue;
                 $data = json_decode($resp, true);
                 if (!is_array($data) || !isset($data[0])) continue;
@@ -624,6 +705,8 @@ if (!function_exists('prewarm_translations_parallel')) {
                 }
                 $translated = trim($translated);
                 if ($translated === '' || $translated === $h['text']) continue;
+                // ★ Apply post-translation corrections before caching
+                if (function_exists('tr_fix_en')) $translated = tr_fix_en($translated);
                 @file_put_contents($cacheDir . '/' . $h['key'] . '.txt', $translated, LOCK_EX);
             }
             @curl_multi_close($mh);
@@ -2012,7 +2095,7 @@ if ($page === 'single') {
         //   set থাকলে (subcategory page) এই branch-ই execute হত না; $pagedGrid empty
         //   থেকে "কোনো সংবাদ পাওয়া যায়নি" দেখাত। এখন `!$searchQuery` করায় subcategory
         //   page-ও এখানে আসে। $currentSub থাকলে line 1429 থেকে $currentCat-ও set হয়,
-        //   তাই $isCategoryPage=true হবে এবং নিচের category-page logic (top-4 banner
+        //   তাই $isCategoryPage=true হবে এবং নিচের category-page logic (top-5 banner
         //   + side panel "শীর্ষ সংবাদ" + 6-card grid) subcategory-র জন্যও চলবে।
         //   Banner feat-section template gate ও no-res gate থেকেও $currentSub সরানো
         //   হয়েছে (line ~3286, ~3431) যাতে banner দেখায় এবং empty grid-এ "no results"
@@ -2021,16 +2104,18 @@ if ($page === 'single') {
 
         if ($isCategoryPage) {
             // ===== v7.16 CATEGORY PAGE =====
-            // EVERY page: 1 big banner (latest news) + 3 side panel (top stories) + 6 grid = 10 total
-            // Banner + side panel are always the same (top 4 latest); grid shows items 5-10, 11-16, 17-22, etc.
+            // ★ v7.28: side panel "শীর্ষ সংবাদ"-এ এখন ৪টা খবর — আগে ৩টা দেখাত
+            //   (LIMIT 4 = 1 banner + 3 panel; হোম পেজ LIMIT 5 দেখাত, তাই
+            //   অসঙ্গতি ছিল)। এখন: 1 big banner + 4 side panel (top 5 latest) + 6 grid।
+            // Banner + side panel are always the same (top 5 latest); grid shows items 6-11, 12-17, etc.
             $currentPage = max(1, intval($_GET['p'] ?? 1));
 
-            // ----- Step 1: Fetch top 4 latest news for banner (1) + side panel (3) -----
-            // These 4 items show on EVERY page (banner + "শীর্ষ সংবাদ" side panel)
+            // ----- Step 1: Fetch top 5 latest news for banner (1) + side panel (4) -----
+            // These 5 items show on EVERY page (banner + "শীর্ষ সংবাদ" side panel)
             $displayFeatured = [];
             $hasRealFeatured = false;
             try {
-                $stmt = $pdo->prepare($sql . " ORDER BY n.created_at DESC, n.id DESC LIMIT 4");
+                $stmt = $pdo->prepare($sql . " ORDER BY n.created_at DESC, n.id DESC LIMIT 5");
                 $stmt->execute($params);
                 $displayFeatured = array_map(function($row) { $row['subcategory'] = $row['subcategory_name'] ?? ''; return $row; }, array_map('safeMapNewsKeys', $stmt->fetchAll()));
                 if (!empty($displayFeatured)) $hasRealFeatured = true;
@@ -2047,7 +2132,7 @@ if ($page === 'single') {
                 }
             }
 
-            // Grid: 6 items per page (banner + 3 side panel are additional, shown on every page)
+            // Grid: 6 items per page (banner + 4 side panel are additional, shown on every page)
             $gridLimit = 6;
 
             // Fetch total grid count (excluding banner + side panel items)
@@ -5475,13 +5560,25 @@ if ($page === 'single' && !empty($singleNews)): ?>
     }
 
     // ---------- translation cache (per browser session) ----------
+    // ★ v7.27: entries whose value still contains Bengali are POISONED
+    // results from earlier failures (old bug cached the untranslated text).
+    // Purge them once at startup so they get retried this session.
     var mem = {};
-    try { mem = JSON.parse(sessionStorage.getItem('trCacheV1') || '{}') || {}; } catch (e) { mem = {}; }
+    try {
+        mem = JSON.parse(sessionStorage.getItem('trCacheV1') || '{}') || {};
+        var keep = {};
+        for (var k in mem) { if (mem.hasOwnProperty(k) && !BN_RE.test(mem[k])) keep[k] = mem[k]; }
+        mem = keep;
+        sessionStorage.setItem('trCacheV1', JSON.stringify(mem));
+    } catch (e) { mem = {}; }
     var saveTimer = null;
     function saveCache() { try { sessionStorage.setItem('trCacheV1', JSON.stringify(mem)); } catch (e) {} }
 
     // ---------- request queue with light concurrency ----------
     var queue = [], queued = {}, active = 0, MAX_ACTIVE = 4;
+    // ★ v7.27: Google rate-limit (HTTP 429) backoff. While cooling down,
+    // defer new requests; first one after the cooldown probes the endpoint.
+    var rateLimitedUntil = 0, retryTimer = null, rewalks = 0;
     function request(text, cb) {
         if (!text || !BN_RE.test(text)) { cb(text || ''); return; }
         if (mem[text] != null) { cb(mem[text]); return; }
@@ -5491,12 +5588,27 @@ if ($page === 'single' && !empty($singleNews)): ?>
         pump();
     }
     function pump() {
+        // ★ During 429 cooldown, hold the queue and schedule an automatic
+        //   retry — a failed headline must not stay Bengali all session.
+        var now = Date.now();
+        if (rateLimitedUntil > now) {
+            if (!retryTimer) retryTimer = setTimeout(function () {
+                retryTimer = null; pump();
+            }, Math.max(500, rateLimitedUntil - now));
+            return;
+        }
         while (active < MAX_ACTIVE && queue.length) {
             var t = queue.shift();
             active++;
             (function (text) {
                 translateOne(text, function (res) {
-                    mem[text] = res; active--;
+                    active--;
+                    // ★ v7.27: NEVER cache a result that is still Bengali —
+                    //   that is a failed/rate-limited request, not a
+                    //   translation. Retrying later in the same session now
+                    //   works instead of being locked out by poisoned cache.
+                    if (res && BN_RE.test(res) && res === text) { res = null; }
+                    if (res != null && !BN_RE.test(res)) mem[text] = res;
                     var cbs = queued[text] || []; delete queued[text];
                     clearTimeout(saveTimer); saveTimer = setTimeout(saveCache, 800);
                     for (var i = 0; i < cbs.length; i++) { try { cbs[i](res); } catch (e) {} }
@@ -5525,6 +5637,8 @@ if ($page === 'single' && !empty($singleNews)): ?>
         'https://translate.googleapis.com/translate_a/single',
         'https://translate.google.com/translate_a/single'
     ];
+    // ★ v7.27: on HTTP 429 (rate limit) set a 45s cooldown and stop hammering
+    // the endpoint — requests resume automatically after the cooldown.
     function gapi(q, cb) { gapiHost(q, 0, cb); }
     function gapiHost(q, hi, cb) {
         if (hi >= TR_HOSTS.length) { cb(q); return; }
@@ -5544,7 +5658,19 @@ if ($page === 'single' && !empty($singleNews)): ?>
                     if (s.trim()) out = s.trim();
                 }
             } catch (e) {}
-            if (out === null) { gapiHost(q, hi + 1, cb); return; }
+            if (out === null) {
+                // ★ v7.27: a 429 = rate-limited → cooldown + auto re-walk of
+                //   the page after it lifts, so headlines that failed during
+                //   the ban get a second chance this same visit.
+                if (xhr.status === 429) {
+                    rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + 45000);
+                    if (rewalks < 2) {
+                        rewalks++;
+                        setTimeout(function () { walk(document.body); }, 46000);
+                    }
+                }
+                gapiHost(q, hi + 1, cb); return;
+            }
             cb(out);
         };
         xhr.onerror   = function () { gapiHost(q, hi + 1, cb); };
@@ -5566,6 +5692,23 @@ if ($page === 'single' && !empty($singleNews)): ?>
         }
     }
 
+    // ---------- ★ post-translation corrections (same as PHP tr_fix_en) ----------
+    // Google renders Bengali "কনকনে" as the region name "Konkan"; it means
+    // biting/bitter cold. Applied after every successful translation so the
+    // browser-session cache is corrected too.
+    function trFixEn(s) {
+        if (!s) return s;
+        // Real-region guard: "Konkan Coast/Region/..." is the actual place — untouched.
+        if (/Konkan\s+(Coast|coast|Region|region|railway|Railway|district|District|area|Area|belt|Belt)/.test(s)) return s;
+        s = s.replace(/\bKonkan\b/g, 'bitter cold')
+             .replace(/\bthe bitter cold winter\b/gi, 'the bitter-cold winter')
+             .replace(/\bis winter\b/g, 'is in the grip of winter')
+             .replace(/\bin the bitter cold winter\b/gi, 'in the bitter-cold winter');
+        // Re-capitalise if "bitter cold" now starts the sentence (headline case)
+        s = s.replace(/^([a-z])/, function (m) { return m.toUpperCase(); });
+        return s;
+    }
+
     // ---------- DOM processing ----------
     var seen = new WeakSet();
     function handleText(node) {
@@ -5575,10 +5718,12 @@ if ($page === 'single' && !empty($singleNews)): ?>
         if (!v.replace(DANDA_RE, '')) return;          // bare danda / whitespace only
         var parent = node.parentNode;
         if (skipEl(parent)) return;
-        seen.add(node);                                 // never retry a failed node
+        seen.add(node);                                 // never retry a SUCCEEDED node
         var orig = v;
         request(v, function (t) {
             if (t && t !== orig && document.contains(node)) {
+                // ★ Post-translation corrections (Konkan → bitter cold etc.)
+                t = trFixEn(t);
                 // ★ Relabel "country" → "National" everywhere it appears as a
                 //   label (badges, nav/sidebar lists, card labels, page heading).
                 //   Google Translate returns the Bengali subcategory name as
@@ -5589,6 +5734,10 @@ if ($page === 'single' && !empty($singleNews)): ?>
                     t = t.replace(/\bthe country\b/gi, 'National').replace(/\bcountry\b/gi, 'National');
                 }
                 node.nodeValue = t;
+            } else if (t == null) {
+                // ★ v7.27: failed (rate-limited) translation — release the
+                //   node so the post-cooldown re-walk can translate it.
+                seen.delete(node);
             }
         });
     }
@@ -5613,7 +5762,7 @@ if ($page === 'single' && !empty($singleNews)): ?>
             for (var pi = 0; pi < parts0.length; pi++) {
                 (function (idx) {
                     request(parts0[idx], function (res) {
-                        outs0[idx] = res;
+                        outs0[idx] = res == null ? parts0[idx] : trFixEn(res);
                         if (++done0 === parts0.length) {
                             var nt = outs0.join(BRAND);
                             if (nt && nt !== t0) document.title = nt;
@@ -5622,7 +5771,7 @@ if ($page === 'single' && !empty($singleNews)): ?>
                 })(pi);
             }
         } else {
-            request(t0, function (t) { if (t && t !== t0) document.title = t; });
+            request(t0, function (t) { if (t && t !== t0) document.title = trFixEn(t); });
         }
     }
 

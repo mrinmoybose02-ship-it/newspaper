@@ -1841,6 +1841,141 @@ if (preg_match_all('#<a href="([^"]+)"\s+class="tag-pill"[^>]*>\s*<i class="fas 
 //    from index.php's scope (before extraction overwrites $categories).
 //    This gives accurate total counts per category + subcategory counts —
 //    no AJAX needed, instant display, 100% accurate.
+    // ★ v3.67: Force translation — custom translator that doesn't depend on bn_to_en()
+    //    Uses cURL + file_get_contents fallback + same cache as bn_to_en()
+// ★ v3.119: translator closure ekhon TOP-LEVEL scope-e define hoy —
+//    category/search/home page-er card TITLE/TIME-o eta diye translate
+//    hoy. (v3.118 te ei closure shudhu $isSinglePage block-e define hoto,
+//    tai category page-er cards kokhono ota use korte parto na — user-er
+//    marked screenshot ei jonno Bengali title/time dekha jechhilo.)
+if ($isEnglish && !isset($forceTranslate)) {
+
+        // Custom translation function — independent of index.php's bn_to_en()
+        $forceTranslate = function($text) {
+            $text = trim($text);
+            if (empty($text) || !preg_match('/[\x{0980}-\x{09FF}]/u', $text)) return $text;
+
+            // Cache check (same cache dir as bn_to_en)
+            $cacheDir = __DIR__ . '/cache_tr';
+            if (!is_dir($cacheDir)) @mkdir($cacheDir, 0775, true);
+            $cacheKey = 'tr_' . hash('sha256', $text);
+            $cacheFile = $cacheDir . '/' . $cacheKey . '.txt';
+            if (file_exists($cacheFile) && (time() - filemtime($cacheFile) < 86400 * 30)) {
+                $cached = @file_get_contents($cacheFile);
+                if ($cached !== false && $cached !== '' && !preg_match('/[\x{0980}-\x{09FF}]/u', $cached)) return $cached;
+            }
+
+            // Split into chunks (Google limit ~1500 chars)
+            $chunks = [];
+            if (mb_strlen($text, 'UTF-8') > 1400) {
+                $sentences = preg_split('/(?<=[.!?।॥])\s+/u', $text);
+                $cur = '';
+                foreach ($sentences as $s) {
+                    if (mb_strlen($cur . ' ' . $s, 'UTF-8') > 1400) {
+                        if ($cur !== '') $chunks[] = $cur;
+                        $cur = $s;
+                    } else { $cur = $cur === '' ? $s : $cur . ' ' . $s; }
+                }
+                if ($cur !== '') $chunks[] = $cur;
+            } else { $chunks[] = $text; }
+
+            $translated = '';
+            foreach ($chunks as $chunk) {
+                $url = 'https://translate.google.com/translate_a/single?client=gtx&sl=bn&tl=en&dt=t&q=' . rawurlencode($chunk);
+                $chunkTrans = '';
+
+                // Method 1: cURL
+                if (function_exists('curl_init') && empty($chunkTrans)) {
+                    try {
+                        $ch = @curl_init();
+                        if ($ch !== false) {
+                            @curl_setopt_array($ch, [
+                                    CURLOPT_URL => $url,
+                                    CURLOPT_RETURNTRANSFER => true,
+                                    CURLOPT_SSL_VERIFYPEER => false,
+                                    CURLOPT_TIMEOUT => 6,
+                                    CURLOPT_CONNECTTIMEOUT => 4,
+                                    CURLOPT_FOLLOWLOCATION => true,
+                                    CURLOPT_HTTPHEADER => ['User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Accept: application/json'],
+                                ]);
+                            $resp = @curl_exec($ch);
+                            $code = @curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                            @curl_close($ch);
+                            if ($code === 200 && !empty($resp)) {
+                                $data = json_decode($resp, true);
+                                if (is_array($data) && isset($data[0])) {
+                                    foreach ($data[0] as $pair) {
+                                        if (is_array($pair) && isset($pair[0]) && is_string($pair[0])) $chunkTrans .= $pair[0];
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception $e) {}
+                }
+
+                // Method 2: file_get_contents (fallback if cURL fails)
+                if (empty($chunkTrans) && ini_get('allow_url_fopen')) {
+                    try {
+                        $ctx = stream_context_create(['http' => [
+                                'timeout' => 6,
+                                'header' => "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\nAccept: application/json\r\n"
+                            ], 'ssl' => ['verify_peer' => false, 'verify_peer_name' => false]]);
+                        $resp = @file_get_contents($url, false, $ctx);
+                        if (!empty($resp)) {
+                            $data = json_decode($resp, true);
+                            if (is_array($data) && isset($data[0])) {
+                                foreach ($data[0] as $pair) {
+                                    if (is_array($pair) && isset($pair[0]) && is_string($pair[0])) $chunkTrans .= $pair[0];
+                                }
+                            }
+                        }
+                    } catch (Exception $e) {}
+                }
+
+                $translated .= ($chunkTrans !== '' ? $chunkTrans : $chunk) . ' ';
+            }
+
+            $translated = trim($translated);
+            if (!empty($translated) && !preg_match('/[\x{0980}-\x{09FF}]/u', $translated)) {
+                @file_put_contents($cacheFile, $translated, LOCK_EX);
+                return $translated;
+            }
+            return $text; // fallback
+        };
+
+    // Translate each text node in HTML (preserve tags)
+    // ★ v3.119: shudhu single page-e (ei pass $article['content'] diye
+    //    chalaye — category page-e $article['content'] khali, skip hoy).
+    if ($isSinglePage && !empty($article['content'])) {
+        $article['content'] = preg_replace_callback('#>([^<]+)<#u', function($m) use ($forceTranslate) {
+            $text = trim($m[1]);
+            if (empty($text) || !preg_match('/[\x{0980}-\x{09FF}]/u', $text)) {
+                return '>' . $m[1] . '<';
+            }
+            $result = $forceTranslate($text);
+            return '>' . $result . '<';
+        }, $article['content']);
+    }
+}
+
+// ★ v3.119: mo_tr() — card loops er jonnno ek-line helper. Bengali thakle
+//    translate kore, na thakle/translate fail korle ORIGINAL text fire dey.
+//    Title + time-ago string gulor jonnno (badge en_label() e ache already).
+//    NOTE: conditional function definition (function_exists guard diye) —
+//    jate double-define holei fatal error na hoy.
+if (!function_exists('mo_tr')) {
+    if (isset($forceTranslate)) {
+        function mo_tr($s) {
+            global $forceTranslate;
+            if ($s === null || $s === '' || !preg_match('/[\x{0980}-\x{09FF}]/u', (string)$s)) return $s;
+            $r = $forceTranslate((string)$s);
+            return ($r !== '' && $r !== null) ? $r : $s;
+        }
+    } else {
+        function mo_tr($s) { return $s; }
+    }
+}
+
 $catList = [];
 foreach ($dbCategories as $cat) {
     $catName = $cat['name'];  // Bengali name from DB
@@ -1848,6 +1983,11 @@ foreach ($dbCategories as $cat) {
     //    en_label() returns the English label (e.g. "video" → we want "Video");
     //    _mo_ucfirst_cat is a no-op for Bengali, so bilingual labels stay correct.
     $_catDisplayName = function_exists('en_label') ? en_label($catName) : $catName;
+    // ★ v3.119: en_label() fail korle (unknown category) display name Bengali
+    //    roye jeto sidebar-e — mo_tr() fallback diye translate kori.
+    if ($isEnglish && preg_match('/[\x{0980}-\x{09FF}]/u', $_catDisplayName) && function_exists('mo_tr')) {
+        $_catDisplayName = mo_tr($_catDisplayName);
+    }
     $catList[] = [
         'name'        => $catName,
         'displayName' => _mo_ucfirst_cat($_catDisplayName),
@@ -1991,6 +2131,8 @@ $article = [
     'related'  => [],
 ];
 
+
+
 if ($isSinglePage) {
     // Title
     if (preg_match('#<h1 class="news-title"[^>]*>(.*?)</h1>#us', $html, $tm)) {
@@ -2119,113 +2261,45 @@ if ($isSinglePage) {
         $article['content'] = preg_replace('#<(p|span|section)\s+[^>]*>#iu', '<$1>', $article['content']);
     }
 
-    // ★ v3.67: Force translation — custom translator that doesn't depend on bn_to_en()
-    //    Uses cURL + file_get_contents fallback + same cache as bn_to_en()
-    if ($isEnglish && !empty($article['content'])) {
-        if (preg_match('/[\x{0980}-\x{09FF}]/u', $article['content'])) {
 
-            // Custom translation function — independent of index.php's bn_to_en()
-            $forceTranslate = function($text) {
-                $text = trim($text);
-                if (empty($text) || !preg_match('/[\x{0980}-\x{09FF}]/u', $text)) return $text;
-
-                // Cache check (same cache dir as bn_to_en)
-                $cacheDir = __DIR__ . '/cache_tr';
-                if (!is_dir($cacheDir)) @mkdir($cacheDir, 0775, true);
-                $cacheKey = 'tr_' . hash('sha256', $text);
-                $cacheFile = $cacheDir . '/' . $cacheKey . '.txt';
-                if (file_exists($cacheFile) && (time() - filemtime($cacheFile) < 86400 * 30)) {
-                    $cached = @file_get_contents($cacheFile);
-                    if ($cached !== false && $cached !== '' && !preg_match('/[\x{0980}-\x{09FF}]/u', $cached)) return $cached;
+    // ★ v3.118 FIX (user-reported): English mode e single-article page er TITLE,
+    //    HEADLINE ar SUBCATEGORY badge Bengali roye jeto — শুধু content টা
+    //    translate হতো (v3.67)। Marked-screenshot e Bengali headline dekha gelo;
+    //    ekhon egulo server-side translate kore dei (same $forceTranslate
+    //    translator, same cache)। FAIL-SAFE: translator loop hole / timeout hole
+    //    original Bengali text-i thake — page kokhono bhenge na.
+    //    Author "সংবাদ সংকলন" = paper brand — BENGALAI-i thakbe, translate hoy na.
+    //    Related-news translation: render-stage pass (single-page renderer er
+    //    age "v3.118 related pre-render pass" block dekhun) — karon related
+    //    extract hoy ei block-er pore.
+    if ($isEnglish && isset($forceTranslate)) {
+        $_v118_fields = ['title', 'headline'];
+        foreach ($_v118_fields as $_v118_f) {
+            if (!empty($article[$_v118_f])
+                && preg_match('/[\x{0980}-\x{09FF}]/u', $article[$_v118_f])) {
+                $_v118_res = $forceTranslate($article[$_v118_f]);
+                // Accept only if the translator returned something meaningful
+                if ($_v118_res !== '' && $_v118_res !== null) {
+                    $article[$_v118_f] = $_v118_res;
                 }
-
-                // Split into chunks (Google limit ~1500 chars)
-                $chunks = [];
-                if (mb_strlen($text, 'UTF-8') > 1400) {
-                    $sentences = preg_split('/(?<=[.!?।॥])\s+/u', $text);
-                    $cur = '';
-                    foreach ($sentences as $s) {
-                        if (mb_strlen($cur . ' ' . $s, 'UTF-8') > 1400) {
-                            if ($cur !== '') $chunks[] = $cur;
-                            $cur = $s;
-                        } else { $cur = $cur === '' ? $s : $cur . ' ' . $s; }
-                    }
-                    if ($cur !== '') $chunks[] = $cur;
-                } else { $chunks[] = $text; }
-
-                $translated = '';
-                foreach ($chunks as $chunk) {
-                    $url = 'https://translate.google.com/translate_a/single?client=gtx&sl=bn&tl=en&dt=t&q=' . rawurlencode($chunk);
-                    $chunkTrans = '';
-
-                    // Method 1: cURL
-                    if (function_exists('curl_init') && empty($chunkTrans)) {
-                        try {
-                            $ch = @curl_init();
-                            if ($ch !== false) {
-                                @curl_setopt_array($ch, [
-                                    CURLOPT_URL => $url,
-                                    CURLOPT_RETURNTRANSFER => true,
-                                    CURLOPT_SSL_VERIFYPEER => false,
-                                    CURLOPT_TIMEOUT => 6,
-                                    CURLOPT_CONNECTTIMEOUT => 4,
-                                    CURLOPT_FOLLOWLOCATION => true,
-                                    CURLOPT_HTTPHEADER => ['User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Accept: application/json'],
-                                ]);
-                                $resp = @curl_exec($ch);
-                                $code = @curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                                @curl_close($ch);
-                                if ($code === 200 && !empty($resp)) {
-                                    $data = json_decode($resp, true);
-                                    if (is_array($data) && isset($data[0])) {
-                                        foreach ($data[0] as $pair) {
-                                            if (is_array($pair) && isset($pair[0]) && is_string($pair[0])) $chunkTrans .= $pair[0];
-                                        }
-                                    }
-                                }
-                            }
-                        } catch (Exception $e) {}
-                    }
-
-                    // Method 2: file_get_contents (fallback if cURL fails)
-                    if (empty($chunkTrans) && ini_get('allow_url_fopen')) {
-                        try {
-                            $ctx = stream_context_create(['http' => [
-                                'timeout' => 6,
-                                'header' => "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\nAccept: application/json\r\n"
-                            ], 'ssl' => ['verify_peer' => false, 'verify_peer_name' => false]]);
-                            $resp = @file_get_contents($url, false, $ctx);
-                            if (!empty($resp)) {
-                                $data = json_decode($resp, true);
-                                if (is_array($data) && isset($data[0])) {
-                                    foreach ($data[0] as $pair) {
-                                        if (is_array($pair) && isset($pair[0]) && is_string($pair[0])) $chunkTrans .= $pair[0];
-                                    }
-                                }
-                            }
-                        } catch (Exception $e) {}
-                    }
-
-                    $translated .= ($chunkTrans !== '' ? $chunkTrans : $chunk) . ' ';
+            }
+        }
+        // Subcategory badge — en_label() is a *display-label* translator (bn→en).
+        // If it failed to translate (Bengali remains), force-translate it.
+        if (!empty($article['subCat'])
+            && preg_match('/[\x{0980}-\x{09FF}]/u', $article['subCat'])) {
+            if (function_exists('en_label')) {
+                $_v118_sub = en_label($article['subCat']);
+                // en_label returns the input unchanged when it can't translate
+                if ($_v118_sub === $article['subCat']) {
+                    $_v118_sub = $forceTranslate($article['subCat']);
                 }
-
-                $translated = trim($translated);
-                if (!empty($translated) && !preg_match('/[\x{0980}-\x{09FF}]/u', $translated)) {
-                    @file_put_contents($cacheFile, $translated, LOCK_EX);
-                    return $translated;
-                }
-                return $text; // fallback
-            };
-
-            // Translate each text node in HTML (preserve tags)
-            $article['content'] = preg_replace_callback('#>([^<]+)<#u', function($m) use ($forceTranslate) {
-                $text = trim($m[1]);
-                if (empty($text) || !preg_match('/[\x{0980}-\x{09FF}]/u', $text)) {
-                    return '>' . $m[1] . '<';
-                }
-                $result = $forceTranslate($text);
-                return '>' . $result . '<';
-            }, $article['content']);
+            } else {
+                $_v118_sub = $forceTranslate($article['subCat']);
+            }
+            if ($_v118_sub !== '' && $_v118_sub !== null) {
+                $article['subCat'] = $_v118_sub;
+            }
         }
     }
     // Related news (.nc cards inside .rel-sec)
@@ -2597,6 +2671,37 @@ if ($isSinglePage && !empty($article['content'])) {
 if ($isSinglePage) {
     // ★ v2.7: Single article page — render in NEW UI (no longer pass through old HTML)
     // Extracted $article data is used to build a fresh mobile UI.
+
+    // ★ v3.118 related pre-render pass: RELATED-news cards EXTRACT hoy
+    //    upor-er extraction block e (v3.118 title pass er PORE), tai egular
+    //    title/badge translation ekhane render-er thik age kora hoy.
+    //    Guard: $forceTranslate shudhu English mode-e define hoy (v3.118).
+    if ($isEnglish && isset($forceTranslate) && !empty($article['related'])) {
+        foreach ($article['related'] as $_v118_rk => $_v118_rel) {
+            if (!empty($_v118_rel['title'])
+                && preg_match('/[\x{0980}-\x{09FF}]/u', $_v118_rel['title'])) {
+                $_v118_rt = $forceTranslate($_v118_rel['title']);
+                if ($_v118_rt !== '' && $_v118_rt !== null) {
+                    $article['related'][$_v118_rk]['title'] = $_v118_rt;
+                }
+            }
+            if (!empty($_v118_rel['cat'])
+                && preg_match('/[\x{0980}-\x{09FF}]/u', $_v118_rel['cat'])) {
+                if (function_exists('en_label')) {
+                    $_v118_rc = en_label($_v118_rel['cat']);
+                    if ($_v118_rc === $_v118_rel['cat']) {
+                        $_v118_rc = $forceTranslate($_v118_rel['cat']);
+                    }
+                } else {
+                    $_v118_rc = $forceTranslate($_v118_rel['cat']);
+                }
+                if ($_v118_rc !== '' && $_v118_rc !== null) {
+                    $article['related'][$_v118_rk]['cat'] = $_v118_rc;
+                }
+            }
+        }
+    }
+
     $pageTitle = !empty($article['title']) ? $article['title'] . ' — ' . $L['appName'] : $L['appName'];
 
     $shareUrl    = !empty($article['shareUrl']) ? $article['shareUrl'] : ('https://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . ($_SERVER['REQUEST_URI'] ?? '/'));
@@ -3577,6 +3682,8 @@ HTML;
     if (!empty($breakingItems)) {
         $breakingTrack = '';
         foreach ($breakingItems as $bi) {
+            // ★ v3.119: translate breaking headlines in English mode
+            if ($isEnglish && function_exists('mo_tr')) $bi = mo_tr($bi);
             $breakingTrack .= '<span>' . htmlspecialchars($bi) . '</span>';
         }
         // Duplicate for marquee
@@ -3826,7 +3933,12 @@ HTML;
             }
         }
         foreach ($article['related'] as $rel) {
-            $relTimeStr = !empty($rel['time']) ? '<div class="rc-time"><i class="far fa-clock"></i> ' . htmlspecialchars($rel['time']) . '</div>' : '';
+            $_rel_timeRaw = !empty($rel['time']) ? $rel['time'] : '';
+            // ★ v3.119: translate the time-ago string too (was Bengali)
+            if ($_rel_timeRaw !== '' && $isEnglish && function_exists('mo_tr')) {
+                $_rel_timeRaw = mo_tr($_rel_timeRaw);
+            }
+            $relTimeStr = !empty($_rel_timeRaw) ? '<div class="rc-time"><i class="far fa-clock"></i> ' . htmlspecialchars($_rel_timeRaw) . '</div>' : '';
             // ★ v3.116: Badge moved BELOW the image — sits in front of (above)
             //    the title inside .rc-body (user request: "niche / title er aage").
             $relCatStr = !empty($rel['cat']) ? '<span class="cat-badge">' . htmlspecialchars($rel['cat']) . '</span>' : '';
@@ -4326,6 +4438,8 @@ HTML;
     if (!empty($breakingItems)) {
         $breakingTrack = '';
         foreach ($breakingItems as $bi) {
+            // ★ v3.119: translate breaking headlines in English mode
+            if ($isEnglish && function_exists('mo_tr')) $bi = mo_tr($bi);
             $breakingTrack .= '<span>' . htmlspecialchars($bi) . '</span>';
         }
         // Duplicate for marquee
@@ -4371,6 +4485,10 @@ HTML;
             // Translate title for English mode
             if ($isEnglish && function_exists('bn_to_en')) {
                 $_pvidTitle = bn_to_en($_pvidTitle);
+            }
+            // ★ v3.119: mo_tr() fallback (bn_to_en fail → Bengali title roye jeto)
+            if ($isEnglish && function_exists('mo_tr')) {
+                $_pvidTitle = mo_tr($_pvidTitle);
             }
 
             // ★ v3.107: Extract embed URL + poster image for click-to-play
@@ -5714,6 +5832,8 @@ HTML;
 if (!empty($breakingItems)) {
     $breakingTrack = '';
     foreach ($breakingItems as $bi) {
+        // ★ v3.119: translate breaking headlines in English mode
+        if ($isEnglish && function_exists('mo_tr')) $bi = mo_tr($bi);
         $breakingTrack .= '<span>' . htmlspecialchars($bi) . '</span>';
     }
     // Duplicate for marquee
@@ -6031,7 +6151,18 @@ HTML;
             // ★ v3.107: capitalize first letter of cat/sub (block letter)
             $_v379_cat = _mo_ucfirst_cat($_v379_cat);
             $_v379_sub = _mo_ucfirst_cat($_v379_sub);
-            $_v379_timeHtml = !empty($_v379_nc['time']) ? '<span><i class="far fa-clock"></i> ' . htmlspecialchars($_v379_nc['time']) . '</span>' : '';
+            // ★ v3.119: mo_tr() fallback — bn_to_en/en_label fail korle
+            //    title/badge/time Bengali roye jeto (user-er marked screenshot).
+            if (function_exists('mo_tr')) {
+                $_v379_title = mo_tr($_v379_title);
+                if ($_v379_cat !== '') $_v379_cat = mo_tr($_v379_cat);
+                if ($_v379_sub !== '') $_v379_sub = mo_tr($_v379_sub);
+            }
+            $_v379_timeRaw = !empty($_v379_nc['time']) ? $_v379_nc['time'] : '';
+            if ($_v379_timeRaw !== '' && $isEnglish && function_exists('mo_tr')) {
+                $_v379_timeRaw = mo_tr($_v379_timeRaw);
+            }
+            $_v379_timeHtml = !empty($_v379_timeRaw) ? '<span><i class="far fa-clock"></i> ' . htmlspecialchars($_v379_timeRaw) . '</span>' : '';
             // ★ v3.88: "Category / Subcategory" format on featured card
             $_v379_catHtml = '';
             if (!empty($_v379_cat) || !empty($_v379_sub)) {
@@ -6064,6 +6195,11 @@ HTML;
 //    set upstream. ucfirst on an already-capital word is a no-op
 //    ("Cricket" → "Cricket", "Latest News" → "Latest News"), so this is safe.
 $sectionTitle = _mo_ucfirst_cat($sectionTitle);
+// ★ v3.119: mo_tr() fallback — en_label() fail korle section heading Bengali
+//    roye jeto ("খেলাধুলা" → "Sports" hobe ekhon). No-op if already English.
+if ($isEnglish && function_exists('mo_tr')) {
+    $sectionTitle = _mo_ucfirst_cat(mo_tr($sectionTitle));
+}
 $newHTML .= <<<HTML
 <div class="section-head">
     <div class="sh-title">{$sectionTitle}</div>
@@ -6130,7 +6266,21 @@ if (!empty($newsCards)) {
         // ★ v3.107: capitalize first letter of cat/sub (block letter)
         $_nc_cat = _mo_ucfirst_cat($_nc_cat);
         $_nc_sub = _mo_ucfirst_cat($_nc_sub);
-        $timeStr = !empty($nc['time']) ? '<div class="nc-time"><i class="far fa-clock"></i>' . htmlspecialchars($nc['time']) . '</div>' : '';
+        // ★ v3.119 FIX (user-reported, marked screenshot): bn_to_en() fail
+        //    korle / Google Translate block thakle card TITLE Bengali roye
+        //    jeto. mo_tr() fallback diye re-translate — Bengali nao thakle
+        //    no-op (original text fire dey). Badge ("খেলা") ar TIME string
+        //    ("৪ ঘন্টা আগে")-o same fallback.
+        if (function_exists('mo_tr')) {
+            $_nc_title = mo_tr($_nc_title);
+            if ($_nc_cat !== '') $_nc_cat = mo_tr($_nc_cat);
+            if ($_nc_sub !== '') $_nc_sub = mo_tr($_nc_sub);
+        }
+        $_nc_time_raw = !empty($nc['time']) ? $nc['time'] : '';
+        if ($_nc_time_raw !== '' && $isEnglish && function_exists('mo_tr')) {
+            $_nc_time_raw = mo_tr($_nc_time_raw);
+        }
+        $timeStr = !empty($_nc_time_raw) ? '<div class="nc-time"><i class="far fa-clock"></i>' . htmlspecialchars($_nc_time_raw) . '</div>' : '';
         // ★ v3.88: "Category / Subcategory" format — red category, gold subcategory, grey slash
         $catStr = '';
         if (!empty($_nc_cat) || !empty($_nc_sub)) {
@@ -6378,7 +6528,12 @@ if ($page === 'home' && !$searchQuery && !$currentCat) {
 HTML;
         if (!empty($panelCards)) {
             foreach ($panelCards as $pc) {
-                $pcTime = !empty($pc['time']) ? '<div class="nc-time"><i class="far fa-clock"></i> ' . htmlspecialchars($pc['time']) . '</div>' : '';
+                $pcTimeRaw = !empty($pc['time']) ? $pc['time'] : '';
+                // ★ v3.119: translate the time-ago string too (was Bengali)
+                if ($pcTimeRaw !== '' && $isEnglish && function_exists('mo_tr')) {
+                    $pcTimeRaw = mo_tr($pcTimeRaw);
+                }
+                $pcTime = !empty($pcTimeRaw) ? '<div class="nc-time"><i class="far fa-clock"></i> ' . htmlspecialchars($pcTimeRaw) . '</div>' : '';
                 // ★ v3.88: Look up subcategory for this panel card via batch map
                 $_pc_sub = $ncGetSub($pc['href']);
                 // ★ v3.95+v3.99: Duplicate check — don't add gold sub ONLY if:
@@ -6398,6 +6553,11 @@ HTML;
                 } elseif (!$isEnglish && function_exists('en_label') && $_pc_sub !== '') {
                     $_pc_sub = en_label($_pc_sub);
                 }
+                // ★ v3.119: mo_tr() fallback for the sub badge (en_label fail
+                //    korle Bengali roye jeto — user-er marked screenshot)
+                if ($isEnglish && $_pc_sub !== '' && function_exists('mo_tr')) {
+                    $_pc_sub = mo_tr($_pc_sub);
+                }
                 // ★ v3.107: capitalize first letter of subcategory (block letter)
                 $_pc_sub = _mo_ucfirst_cat($_pc_sub);
                 // ★ v3.88: "Category / Subcategory" format — red category, gold subcategory
@@ -6410,6 +6570,11 @@ HTML;
                 $_pc_title = $pc['title'];
                 if ($isEnglish && function_exists('bn_to_en')) {
                     $_pc_title = bn_to_en($_pc_title);
+                }
+                // ★ v3.119: mo_tr() fallback for the title + time (bn_to_en
+                //    fail korle Bengali roye jeto — marked screenshot)
+                if ($isEnglish && function_exists('mo_tr')) {
+                    $_pc_title = mo_tr($_pc_title);
                 }
                 // ★ v3.103: Render thumbnail — <video> if image is .mp4, else <img>
                 $_pc_thumb = _renderCardThumb($pc['img'], 'nc-img');

@@ -20,7 +20,26 @@ error_reporting(E_ERROR | E_PARSE);
 //    stacks safely on top of the upstream _mo_ucfirst_cat() calls.
 //    (Skipped for AJAX/JSON responses — those have no badges.)
 if (function_exists('ob_start') && function_exists('mb_strtoupper') && empty($_GET['ajax_today_news'])) {
-    ob_start(function($html) {
+    // ★ v3.120: label re-naming pass — "The National" → "National",
+    //    "The country" → "Desh" — applied to the SAME label-carrying
+    //    elements as the ucfirst pass below (badges, tabs, headings,
+    //    sidebar links). Runs before the ucfirst callback so the fixed
+    //    label also gets its block letter. The \b boundaries keep article
+    //    body text (which is not inside these label elements) untouched.
+    $_moLabelEl = '(?:sh-title|nc-cat|nc-sub|fc-cat|art-cat|si-cat|sb-cat-name|sb-sub-name|cat-badge|cb|fcs|cat-panel-title|kn-sub-link|npi-cat|cat-tab)';
+    ob_start(function($html) use ($_moLabelEl) {
+        // Pass 1: relabel inside label elements only
+        $html = preg_replace_callback(
+            '/(<(?:div|span|a|h2|button)\b[^>]*class="[^"]*' . $_moLabelEl . '[^"]*"[^>]*>)\s*([^<]*?)(<\/)/u',
+            function($m) {
+                $fixed = $m[2];
+                $fixed = preg_replace('/\bThe\s+National\b/iu', 'National', $fixed);
+                $fixed = preg_replace('/\bThe\s+Country\b/i', 'Desh', $fixed);
+                return $m[1] . $fixed . $m[3];
+            },
+            $html
+        );
+        // Pass 2: block-letter first char (v3.110, unchanged)
         return preg_replace_callback(
             '/(<(?:div|span|a|h2)\b[^>]*class="[^"]*(?:sh-title|nc-cat|nc-sub|fc-cat|art-cat|si-cat|sb-cat-name|sb-sub-name|cat-badge)[^"]*"[^>]*>)(\s*)(\p{L})/u',
             function($m) { return $m[1] . $m[2] . mb_strtoupper($m[3], 'UTF-8'); },
@@ -577,12 +596,12 @@ $__moTrScript = <<<'MOJS'
         var orig = v;
         request(v, function (t) {
             if (t && t !== orig && document.contains(node)) {
-                // ★ Relabel "country" → "National" everywhere it appears as a
-                //   label (badges, card labels, subcategory spans, panel titles).
-                //   Google Translate returns the Bengali subcategory name as
-                //   "the country"; show "National" instead. Scoped to label
+                // ★ v3.120: USER REQUEST — label re-naming (was: country→National).
+                //   Google Translate returns "The national" for জাতীয় and
+                //   "The country" for দেশ. The user wants the English label to
+                //   read "National" (জাতীয়) and "Desh" (দেশ). Scoped to label
                 //   elements only, so article titles/excerpts/body that happen
-                //   to contain the word "country" are never changed.
+                //   to contain these words are never changed.
                 // ★ v3.111: USER REQUEST — every category/subcategory label must
                 //   start with an UPPERCASE (block) letter. Google Translate
                 //   returns lowercase English (e.g. "cricket", "crime",
@@ -590,12 +609,15 @@ $__moTrScript = <<<'MOJS'
                 //   _mo_ucfirst_cat() and the v3.110 output-buffer regex only
                 //   see the original HTML — they never see this client-side
                 //   translation. So capitalize the first ASCII letter here,
-                //   inside the same label-element scope as the "country" fix.
+                //   inside the same label-element scope as the re-naming fix.
                 //   Added .fc-cat, .sh-title, .sb-cat-name, .sb-sub-name to the
                 //   closest() list so featured-card titles, section headings and
                 //   sidebar sub-category links are covered too.
-                if (parent && parent.closest && parent.closest('.cb, .fcs, .sec-title, .nc-cat, .nc-sub, .fc-cat, .si-cat, .art-cat, .sb-cat-name, .sb-sub-name, .cpc-time, .ksn, .sb-si, .kn-sub-link, .cat-panel-title, .cat-panel-head, .sh-title, .cat-badge')) {
-                    t = t.replace(/\bthe country\b/gi, 'National').replace(/\bcountry\b/gi, 'National');
+                if (parent && parent.closest && parent.closest('.cb, .fcs, .sec-title, .nc-cat, .nc-sub, .fc-cat, .si-cat, .art-cat, .sb-cat-name, .sb-sub-name, .cpc-time, .ksn, .sb-si, .kn-sub-link, .cat-panel-title, .cat-panel-head, .sh-title, .cat-badge, .npi-cat, .cat-tab')) {
+                    t = t.replace(/\bThe\s+National\b/gi, 'National')
+                         .replace(/\bThe\s+Country\b/gi, 'Desh')
+                         .replace(/^national\b/i, 'National')
+                         .replace(/^country\b/i, 'Desh');
                     // Capitalize the first ASCII letter (skip leading whitespace
                     // and any leading non-letter such as "/" or digits). Bengali
                     // / other case-less scripts are left untouched because the
@@ -933,10 +955,36 @@ function _renderCardThumb($imgUrl, $cssClass) {
  *     labels actually get their first letter capitalized.
  *   - Returns the original value untouched if it is empty / not a string.
  */
+// ★ v3.120: LABEL RE-NAMING RULES (user request) — Google Translate
+//    returns "The national" for জাতীয় and "The country" for দেশ.
+//    The user wants the final English label to read "National" for the
+//    জাতীয় category, and "Desh" for the দেশ label. This helper is the
+//    choke point every category/subcategory label passes through
+//    (badges, tabs, section headings, sidebar), so normalising here
+//    covers ALL server-side render paths at once. Idempotent, and a
+//    no-op for Bengali text (rules only match ASCII).
+function _mo_fix_label($s) {
+    if ($s === null || $s === '') return $s;
+    $s = (string)$s;
+    // "The national" / "the National" / "The National" → "National"
+    $s = preg_replace('/\bThe\s+National\b/iu', 'National', $s);
+    // "The country" / "the Country" → "Desh"
+    $s = preg_replace('/\bThe\s+Country\b/iu', 'Desh', $s);
+    // Bare lowercase leftovers from older translators ("national", "country")
+    // at the very start of a label → canonical spelling.
+    if (preg_match('/^\s*(national)\b/iu', $s)) {
+        $s = preg_replace('/^\s*national\b/iu', 'National', $s);
+    }
+    if (preg_match('/^\s*(country)\b/iu', $s)) {
+        $s = preg_replace('/^\s*country\b/iu', 'Desh', $s);
+    }
+    return $s;
+}
 function _mo_ucfirst_cat($s) {
     if ($s === null || $s === '') return $s;
     $s = trim((string)$s);
     if ($s === '') return $s;
+    $s = _mo_fix_label($s);
     $first = mb_substr($s, 0, 1, 'UTF-8');
     $rest  = mb_substr($s, 1, null, 'UTF-8');
     return mb_strtoupper($first, 'UTF-8') . $rest;
@@ -2297,6 +2345,9 @@ if ($isSinglePage) {
             } else {
                 $_v118_sub = $forceTranslate($article['subCat']);
             }
+            // ★ v3.120: normalize translated subcategory label —
+            //    "The country" → "Desh" (user request) + block letter.
+            $_v118_sub = _mo_ucfirst_cat($_v118_sub);
             if ($_v118_sub !== '' && $_v118_sub !== null) {
                 $article['subCat'] = $_v118_sub;
             }
@@ -2695,6 +2746,10 @@ if ($isSinglePage) {
                 } else {
                     $_v118_rc = $forceTranslate($_v118_rel['cat']);
                 }
+                // ★ v3.120: normalize the translated badge label — Google
+                //    Translate returns "The national"/"The country"; the user
+                //    wants "National"/"Desh". Also re-applies block letter.
+                $_v118_rc = _mo_ucfirst_cat($_v118_rc);
                 if ($_v118_rc !== '' && $_v118_rc !== null) {
                     $article['related'][$_v118_rk]['cat'] = $_v118_rc;
                 }
@@ -6158,6 +6213,10 @@ HTML;
                 if ($_v379_cat !== '') $_v379_cat = mo_tr($_v379_cat);
                 if ($_v379_sub !== '') $_v379_sub = mo_tr($_v379_sub);
             }
+            // ★ v3.120: normalize the label AFTER mo_tr() — it can return
+            //    "The national" / "The country"; fix to "National" / "Desh".
+            $_v379_cat = _mo_ucfirst_cat($_v379_cat);
+            $_v379_sub = _mo_ucfirst_cat($_v379_sub);
             $_v379_timeRaw = !empty($_v379_nc['time']) ? $_v379_nc['time'] : '';
             if ($_v379_timeRaw !== '' && $isEnglish && function_exists('mo_tr')) {
                 $_v379_timeRaw = mo_tr($_v379_timeRaw);
@@ -6276,6 +6335,11 @@ if (!empty($newsCards)) {
             if ($_nc_cat !== '') $_nc_cat = mo_tr($_nc_cat);
             if ($_nc_sub !== '') $_nc_sub = mo_tr($_nc_sub);
         }
+        // ★ v3.120: mo_tr() can return "The national" / "The country" —
+        //    re-run the label fixer (relabel + block letter) AFTER the
+        //    translation fallback so the final badge text is normalized.
+        $_nc_cat = _mo_ucfirst_cat($_nc_cat);
+        $_nc_sub = _mo_ucfirst_cat($_nc_sub);
         $_nc_time_raw = !empty($nc['time']) ? $nc['time'] : '';
         if ($_nc_time_raw !== '' && $isEnglish && function_exists('mo_tr')) {
             $_nc_time_raw = mo_tr($_nc_time_raw);

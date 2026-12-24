@@ -299,12 +299,23 @@ $current_lang = ($SITE_LANG === 'en') ? 'English' : 'বাংলা';
  * In Bengali mode returns the input unchanged. In English mode looks up
  * a translation table — unknown names pass through unchanged so news
  * titles/excerpts stay Bengali.
+ * ★ v7.32 FIX (English mode showed Bengali subcategories): subcategory
+ *   names are now translated here too. Previously en_label() only knew
+ *   the 20 main category names — subcategory names rendered straight
+ *   from the DB ($ps['name'] etc.), so nav dropdowns, the sidebar
+ *   "বিভাগসমূহ" list, golden subcategory badges and the subcategory
+ *   page heading all stayed Bengali in English mode. Unknown names still
+ *   pass through unchanged (see bn_to_en() note below).
+ * ★ v7.32 NOTE: if a subcategory is NOT in this table, en_label() falls
+ *   back to bn_to_en() (Google Translate + cache) so it still comes out
+ *   in English instead of raw Bengali.
  */
 if (!function_exists('en_label')) {
     function en_label($bn) {
         if ($bn === null || $bn === '') return $bn;
         if (empty($GLOBALS['SITE_LANG']) || $GLOBALS['SITE_LANG'] !== 'en') return $bn;
-        $map = [
+        static $map = [
+            // ===== main categories =====
             'প্রধান খবর'  => 'Headlines',
             'জাতীয়'      => 'National',
             'রাজনীতি'     => 'Politics',
@@ -325,9 +336,108 @@ if (!function_exists('en_label')) {
             'ভ্রমণ'      => 'Travel',
             'চাকরি'      => 'Jobs',
             'আর্কাইভ'     => 'Archive',
+            // ===== ★ v7.32 subcategories (common Bengali news-site names) =====
+            'বাংলাদেশ'          => 'Bangladesh',
+            'বিশ্ব'             => 'World',
+            'কলকাতা'           => 'Kolkata',
+            'রাজ্য'            => 'State',
+            'জেলা'             => 'District',
+            'ক্রীড়া'           => 'Sports',
+            'সিনেমা'           => 'Cinema',
+            'গণমাধ্যম'         => 'Media',
+            'সাহিত্য'          => 'Literature',
+            'উপন্যাস'           => 'Novel',
+            'গল্প'             => 'Story',
+            'কবিতা'            => 'Poetry',
+            'প্রবাস'           => 'Expatriate',
+            'প্রবাসী'           => 'Expatriates',
+            'নির্বাচন'          => 'Election',
+            'সংসদ'             => 'Parliament',
+            'আইন'              => 'Law',
+            'আদালত'            => 'Court',
+            'পুলিশ'            => 'Police',
+            'অপরাধ'            => 'Crime',
+            'দুর্ঘটনা'          => 'Accident',
+            'বাজার'            => 'Market',
+            'ব্যবসা'           => 'Business',
+            'ব্যাংকিং'          => 'Banking',
+            'শেয়ার বাজার'      => 'Share Market',
+            'ফুটবল'            => 'Football',
+            'ক্রিকেট'           => 'Cricket',
+            'টেনিস'            => 'Tennis',
+            'অলিম্পিক'          => 'Olympics',
+            'বিনোদন জগৎ'       => 'Entertainment World',
+            'ধর্ম ও দর্শন'      => 'Religion & Philosophy',
+            'শিক্ষা সংবাদ'      => 'Education News',
+            'প্রযুক্তি সংবাদ'    => 'Technology News',
+            'স্বাস্থ্য সংবাদ'    => 'Health News',
+            'চাকরি সংবাদ'       => 'Job News',
+            'ভ্রমণ গাইড'       => 'Travel Guide',
+            'রান্না'            => 'Cooking',
+            'রেসিপি'           => 'Recipe',
+            'ফ্যাশন'           => 'Fashion',
+            'ফটোগ্রাফি'         => 'Photography',
+            'গেমস'             => 'Games',
+            'গেম'              => 'Games',
+            'মোবাইল'           => 'Mobile',
+            'কম্পিউটার'         => 'Computer',
+            'ইন্টারনেট'         => 'Internet',
+            'সাইবার'            => 'Cyber',
+            'কৃষি সংবাদ'        => 'Agriculture News',
+            'মৎস্য'            => 'Fisheries',
+            'পশুপালন'           => 'Livestock',
+            'আবহাওয়া'          => 'Weather',
+            'পরিবেশ'           => 'Environment',
+            'দুর্যোগ'           => 'Disaster',
+            'নারী'             => 'Women',
+            'শিশু'             => 'Children',
+            'যুবসমাজ'          => 'Youth',
+            'প্রবাস জীবন'       => 'Expatriate Life',
+            'লাইভস্টাইল'        => 'Lifestyle',
+            'রূপচর্চা'          => 'Beauty',
+            'সম্পর্ক'           => 'Relationships',
+            'পোশাক'            => 'Clothing',
+            'ভাইরাল'            => 'Viral',
+            'অডিও'             => 'Audio',
+            'ভিডিও'            => 'Video',
+            'গান'              => 'Music',
+            'নাচ'              => 'Dance',
+            'নাটক'             => 'Drama',
+            'টেলিভিশন'          => 'Television',
+            'ওটিটি'            => 'OTT',
+            'রাজনীতি সংবাদ'     => 'Politics News',
+            'অর্থনীতি সংবাদ'    => 'Economy News',
+            'আন্তর্জাতিক সংবাদ' => 'International News',
+            'জাতীয় সংবাদ'      => 'National News',
+            'পশ্চিমবঙ্গ'        => 'West Bengal',
+            'বাংলা'            => 'Bengali',
+            'দেশ'              => 'National',   // ★ matches the JS relabel rule: subcategory "দেশ" shows "National"
+            'সারা দেশ'         => 'Across the Country',
+            'জাতীয় ও রাজনীতি'   => 'National & Politics',
+            'শরীরচর্চা'         => 'Fitness',
+            'যোগব্যায়াম'        => 'Yoga',
+            'ধ্যান'             => 'Meditation',
+            'চিকিৎসা'           => 'Medical',
+            'ঔষধ'              => 'Medicine',
+            'ডায়াবেটিস'        => 'Diabetes',
+            'করোনা'            => 'Corona',
+            'কোভিড'            => 'COVID',
+            'ভাইরাস'            => 'Virus',
+            'পর্যটন'           => 'Tourism',
+            'হোটেল'            => 'Hotel',
+            'রেস্টুরেন্ট'        => 'Restaurant',
+            'পাহাড়'            => 'Hills',
+            'সমুদ্র'            => 'Sea',
+            'ইতিহাস'           => 'History',
         ];
         $key = trim((string)$bn);
-        return $map[$key] ?? $bn;
+        if (isset($map[$key])) return $map[$key];
+        // ★ v7.32: unknown subcategory/category name — let bn_to_en() try
+        //   Google Translate (cached) instead of showing raw Bengali.
+        if (preg_match('/[\x{0980}-\x{09FF}]/u', $key)) {
+            return bn_to_en($key);
+        }
+        return $bn;
     }
 }
 
@@ -597,6 +707,66 @@ if (!function_exists('bn_to_en_html')) {
     }
 }
 
+if (!function_exists('remove_empty_styled_boxes')) {
+    /**
+     * ★ v7.39 EMPTY-BOX GAP FIX (ছবি ও লেখার মাঝের ফাঁক সরানো):
+     *  কনটেন্টে পেস্ট করা খালি বক্স রিমুভ করে — যে এলিমেন্টের ভেতরে কোনো
+     *  লেখা নেই (শুধু whitespace/&nbsp;) এবং কোনো মিডিয়াও নেই, সেটি ব্রাউজারে
+     *  খালি বক্স হিসেবে আঁকা হয় (সাধারণত লাল/রঙিন বর্ডার-ওয়ালা) এবং মূল ছবির
+     *  নিচে লেখা শুরু হওয়ার আগে অযথা বড় গ্যাপ তৈরি করে। DOM-ভিত্তিক, নিরাপদ:
+     *  ভেতরে লেখা/ছবি/ভিডিও/লিংক থাকলে এলিমেন্ট কখনো সরানো হয় না।
+     */
+    function remove_empty_styled_boxes($html) {
+        if ($html === null || $html === '') return $html;
+        if (!class_exists('DOMDocument')) return $html;
+
+        $dom = new DOMDocument('1.0', 'UTF-8');
+        $prevErr = libxml_use_internal_errors(true);
+        $flags = 0;
+        if (defined('LIBXML_HTML_NOIMPLIED'))  $flags |= LIBXML_HTML_NOIMPLIED;
+        if (defined('LIBXML_HTML_NODEFDTD'))   $flags |= LIBXML_HTML_NODEFDTD;
+        if (defined('LIBXML_NOERROR'))         $flags |= LIBXML_NOERROR;
+        $dom->loadHTML('<?xml encoding="UTF-8"?><root>' . $html . '</root>', $flags);
+        libxml_clear_errors();
+        libxml_use_internal_errors($prevErr);
+
+        $root = $dom->getElementsByTagName('root')->item(0);
+        if (!$root) return $html;
+
+        // মিডিয়া/ইন্টারঅ্যাক্টিভ ট্যাগ — এগুলোর একটিও সাবট্রিতে থাকলে এলিমেন্ট রাখব
+        $keepTags = ['img','iframe','video','audio','embed','object','canvas','svg','input','button','select','textarea','a','form','map','area'];
+        // ব্লক-লেভেল কনটেইনার — শুধু এগুলোর খালিত্ব পরীক্ষা করি (inline স্টাইল-স্প্যান ইত্যাদি স্পর্শ করি না)
+        $blockTags = ['div','p','section','article','blockquote','table','tbody','thead','tfoot','tr','td','th','figure','figcaption','aside','main','ul','ol','li','span'];
+
+        // বারবার স্ক্যান — ভেতরের সব খালি এলিমেন্ট সরার পর বাইরেরটিও খালি হলে সেটিও সরতে হয়
+        $pass = 0;
+        do {
+            $removed = 0;
+            $pass++;
+            foreach (iterator_to_array($root->getElementsByTagName('*')) as $el) {
+                if (!in_array(strtolower($el->nodeName), $blockTags, true)) continue;
+                // সাবট্রিতে মিডিয়া ট্যাগ আছে কিনা — থাকলে অক্ষত রাখব
+                $hasMedia = false;
+                foreach ($keepTags as $kt) {
+                    if ($el->getElementsByTagName($kt)->length > 0) { $hasMedia = true; break; }
+                }
+                if ($hasMedia) continue;
+                // টেক্সট খালি কিনা (whitespace + nbsp বাদ দিয়ে)
+                $txt = preg_replace('/[\s\x{00A0}\x{200B}\x{200C}\x{200D}\x{FEFF}]+/u', '', $el->textContent);
+                if ($txt !== '') continue;
+                // খালি এলিমেন্ট — সরাই। (a/button/input-ও নেই উপরের কিপ-লিস্টে)
+                if ($el->parentNode) { $el->parentNode->removeChild($el); $removed++; }
+            }
+        } while ($removed > 0 && $pass < 10);
+
+        $innerHTML = '';
+        foreach ($root->childNodes as $child) {
+            $innerHTML .= $dom->saveHTML($child);
+        }
+        return ($innerHTML === '') ? $html : $innerHTML;
+    }
+}
+
 /**
  * Prewarm many Bengali texts in parallel using curl_multi.
  * After this call, bn_to_en() on the same texts hits cache = instant.
@@ -768,6 +938,25 @@ if (!function_exists('prewarm_all_news_translations')) {
             }
         }
 
+        // ★ v7.32 FIX: prewarm ALL subcategory names too. en_label() now
+        //   falls back to bn_to_en() for names not in its static table, so
+        //   those names must already be in the translation cache when the
+        //   nav/sidebar render — otherwise each name would be its own
+        //   4-second Google call inside the page's 8-second budget.
+        if (!empty($GLOBALS['catSubcategories']) && is_array($GLOBALS['catSubcategories'])) {
+            foreach ($GLOBALS['catSubcategories'] as $__pwCn => $__pwSubs) {
+                if (!is_array($__pwSubs)) continue;
+                foreach ($__pwSubs as $__pwSub) {
+                    if (!empty($__pwSub['name'])) $texts[] = (string)$__pwSub['name'];
+                }
+            }
+        }
+        // Current subcategory page heading name as well
+        if (!empty($GLOBALS['currentSubData']) && is_array($GLOBALS['currentSubData'])
+            && !empty($GLOBALS['currentSubData']['name'])) {
+            $texts[] = (string)$GLOBALS['currentSubData']['name'];
+        }
+
         $texts = array_values(array_unique(array_filter($texts, function($t) {
             return $t !== null && $t !== '';
         })));
@@ -884,6 +1073,20 @@ $EN_TRANSLATIONS = [
     'শুভ মহা অষ্টমী'         => 'Shubho Maha Ashtami',
     'শুভ মহানবমী'            => 'Shubho Maha Navami',
     'শুভ বিজয়া দশমী'        => 'Shubho Bijoya Dashami',
+    // ===== ★ v7.32 additions — UI strings found still Bengali in EN mode =====
+    // Empty-state / placeholder texts (never appear inside news content).
+    // NOTE: 'নির্মাণাধীন' bare word is deliberately NOT here — it can occur
+    // in news titles ("নির্মাণাধীন সেতু"); only its aria/title phrase variants.
+    'কোনো ভিডিও নেই'                      => 'No videos yet',
+    'এই মুহূর্তে কোনো ভিডিও উপলব্ধ নেই।'       => 'No videos available at the moment.',
+    'এই বিভাগে কোনো সংবাদ নেই।'            => 'No news in this category yet.',
+    'অন্য কিছু দিয়ে খুঁজে দেখুন।'           => 'Try searching for something else.',
+    'বিজ্ঞাপনের জায়গা'                    => 'Ad space',
+    'নির্মাণাধীন — শীঘ্রই আসছে'             => 'Under construction — coming soon',
+    'এই ফিচারটি খুব শীঘ্রই আসছে।'           => 'This feature is coming very soon.',
+    'আমরা কাজ করে যাচ্ছি — অপেক্ষায় থাকুন!'  => 'We are working on it — stay tuned!',
+    'QR কোড — নির্মাণাধীন'                 => 'QR code — under construction',
+    '<h3 id="ucTitle">নির্মাণাধীন</h3>'    => '<h3 id="ucTitle">Under construction</h3>',
 ];
 
 // Start output buffering in English mode so we can apply UI translations
@@ -2878,7 +3081,7 @@ a{color:inherit;text-decoration:none}img{max-width:100%;display:block}
    আপনার 956px কলামে ছবি ~875px হবে — লাল দাগের (x≈42..917) হুবহু মিল।
    আগের v7.36-এর 82% ফাঁক বেশি বড় ছিল; এখন লাল মার্ক অনুযায়ী ঠিক করা হলো।
    (portrait ছবির উচ্চতা-ক্যাপ পরে v7.38-এ লাল মার্ক অনুযায়ী আপডেট হয়েছে — নিচে দেখুন)। */
-.single-img{margin:14px auto;border-radius:4px;overflow:hidden;width:91.5%}
+.single-img{margin:8px auto 6px;border-radius:4px;overflow:hidden;width:91.5%}
 /* ★ v7.38 FIX (নতুন লাল মার্ক — উচ্চতা): মূল ছবির height এখন লাল দাগ পর্যন্ত নামবে।
    নতুন লাল box ছবির ওপর থেকে ~90% নিচে পর্যন্ত টানা
    (একদম নিচের ফাঁকা রাস্তার অংশটুকু বাদ)।
@@ -2906,11 +3109,31 @@ a{color:inherit;text-decoration:none}img{max-width:100%;display:block}
     width: auto;
     height: auto;
     border-radius: 8px;
-    margin: 20px auto;
+    margin: 8px auto;
     display: block;
     box-shadow: 0 4px 10px rgba(0,0,0,0.1);
 }
-.single-headline { margin: 15px 0; padding: 10px 15px; background: #f8f9fa; border-left: 4px solid var(--red); font-size: 11px; font-weight: normal; color: #444; line-height: 1.5; }
+/* ★ v7.39 EMPTY-BOX GAP FIX (CSS রক্ষাকবচ): কনটেন্টে যদি কোনোভাবে খালি
+   বক্স থেকে যায়, সেটির উচ্চতা/মার্জিন সংকুচিত করে দেয় — ছবি ও লেখার
+   মাঝে অযথা ফাঁক আটকে থাকবে না। */
+.single-content > div:empty, .single-content > p:empty,
+.single-content > table:empty, .single-content > section:empty,
+.single-content > figure:empty, .single-content > blockquote:empty {
+    display: none !important;
+    height: 0 !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+}
+/* ★ v7.40: কনটেন্টের প্রথম এলিমেন্টের ওপরের margin জোর করে 0 — মূল ছবির সাথে
+   লেখা গা-ঘেঁসে বসবে, কোনো অবস্থাতেই ওপরে অযথা ফাঁক থাকবে না। */
+.single-content > *:first-child { margin-top: 0 !important; }
+/* ★ v7.40: ছবির আগে-পরে টানা একাধিক খালি লাইন (<br>) থাকলে সেগুলোও ফাঁক বানায় —
+   কনটেন্টের শুরু/শেষের br চেইন লুকিয়ে দেওয়া হয় (ভেতরের স্বাভাবিক br অক্ষত)। */
+.single-content > br:first-child, .single-content > br:last-child,
+.single-content > br:first-child + br, .single-content > br:last-child + br { display: none; }
+
+.single-headline { margin: 12px 0 6px; padding: 10px 15px; background: #f8f9fa; border-left: 4px solid var(--red); font-size: 11px; font-weight: normal; color: #444; line-height: 1.5; }
 .single-tags{margin-top:18px;padding-top:14px;border-top:1px solid var(--border);display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .single-tags-label{font-size:12px;font-weight:700;color:var(--muted);margin-right:4px}
 
@@ -3427,7 +3650,7 @@ $EPAPER_URL = 'epaper.php';
 <span class="kn-arrow"><i class="fas fa-chevron-down"></i></span>
 <div class="kn-drop">
 <?php foreach ($ncSubs as $ns): $nsActive = ($currentSub === (int)$ns['id']); ?>
-<a href="?cat=<?= urlencode($nci) ?>&sub=<?= $ns['id'] ?>" class="kn-drop-link<?= $nsActive ? ' active' : '' ?>"><?= htmlspecialchars($ns['name']) ?><?php $sc = $subPostCounts[$ns['id']] ?? 0; if ($sc > 0): ?><span class="kn-dc"><?= $sc ?></span><?php endif; ?></a>
+<a href="?cat=<?= urlencode($nci) ?>&sub=<?= $ns['id'] ?>" class="kn-drop-link<?= $nsActive ? ' active' : '' ?>"><?= htmlspecialchars(en_label($ns['name'])) ?><?php $sc = $subPostCounts[$ns['id']] ?? 0; if ($sc > 0): ?><span class="kn-dc"><?= $sc ?></span><?php endif; ?></a>
 <?php endforeach; ?>
 <a href="?cat=<?= urlencode($nci) ?>" class="kn-drop-all"><i class="fas fa-th-list"></i> সব দেখুন</a>
 </div>
@@ -3477,7 +3700,7 @@ $EPAPER_URL = 'epaper.php';
 <?php if ($cHasSubs): ?>
 <div class="kn-subs" data-psubs="<?= htmlspecialchars(en_label($cn)) ?>">
 <?php foreach ($cSubs as $ps): $psActive = ($currentSub === (int)$ps['id']); $psc = $subPostCounts[$ps['id']] ?? 0; ?>
-<a href="?cat=<?= urlencode($cn) ?>&sub=<?= $ps['id'] ?>" class="kn-sub-link<?= $psActive ? ' active' : '' ?>"><span class="ksn"><?= htmlspecialchars($ps['name']) ?></span><?php if ($psc > 0): ?><span class="ksc"><?= $psc ?></span><?php endif; ?></a>
+<a href="?cat=<?= urlencode($cn) ?>&sub=<?= $ps['id'] ?>" class="kn-sub-link<?= $psActive ? ' active' : '' ?>"><span class="ksn"><?= htmlspecialchars(en_label($ps['name'])) ?></span><?php if ($psc > 0): ?><span class="ksc"><?= $psc ?></span><?php endif; ?></a>
 <?php endforeach; ?>
 </div>
 <?php endif; ?>
@@ -3507,7 +3730,7 @@ $EPAPER_URL = 'epaper.php';
 <?php if ($cHasSubs): ?><span class="sb-st" data-stog="<?= htmlspecialchars(en_label($cn)) ?>"><i class="fas fa-chevron-down"></i></span>
 <ul class="sb-sl" data-ssubs="<?= htmlspecialchars(en_label($cn)) ?>">
 <?php foreach ($cSubs as $ss): $ssActive = ($currentSub === (int)$ss['id']); $ssc = $subPostCounts[$ss['id']] ?? 0; ?>
-<li class="sb-si"><a href="?cat=<?= urlencode($cn) ?>&sub=<?= $ss['id'] ?>" class="<?= $ssActive ? ' active' : '' ?>"><i class="fas fa-circle"></i><span class="ssn"><?= htmlspecialchars($ss['name']) ?></span><?php if ($ssc > 0): ?><span class="ssc"><?= $ssc ?></span><?php endif; ?></a></li>
+<li class="sb-si"><a href="?cat=<?= urlencode($cn) ?>&sub=<?= $ss['id'] ?>" class="<?= $ssActive ? ' active' : '' ?>"><i class="fas fa-circle"></i><span class="ssn"><?= htmlspecialchars(en_label($ss['name'])) ?></span><?php if ($ssc > 0): ?><span class="ssc"><?= $ssc ?></span><?php endif; ?></a></li>
 <?php endforeach; ?>
 </ul><?php endif; ?>
 </li>
@@ -3657,7 +3880,7 @@ $__snSubs = $singleNews['all_subcategories'] ?? [];
 $__snCatKeys = [];
 foreach ($__snCats as $__snCn2) { $k = cat_norm_key((string)$__snCn2); if ($k !== '') $__snCatKeys[$k] = true; }
 foreach ($__snSubs as $__snSb): if (empty($__snSb['name'])) continue; if (isset($__snCatKeys[cat_norm_key((string)$__snSb['name'])])) continue; ?>
-<a href="?cat=<?= urlencode($__snCats[0] ?? ($singleNews['category'] ?? '')) ?>&sub=<?= (int)$__snSb['id'] ?>" class="cb" style="background:var(--gold);color:#000;margin-left:5px;text-transform:capitalize;"><?= htmlspecialchars($__snSb['name']) ?></a>
+<a href="?cat=<?= urlencode($__snCats[0] ?? ($singleNews['category'] ?? '')) ?>&sub=<?= (int)$__snSb['id'] ?>" class="cb" style="background:var(--gold);color:#000;margin-left:5px;text-transform:capitalize;"><?= htmlspecialchars(en_label($__snSb['name'])) ?></a>
 <?php endforeach; ?>
 </div>
 
@@ -3746,7 +3969,14 @@ foreach ($__snSubs as $__snSb): if (empty($__snSb['name'])) continue; if (isset(
     $content
 );
 
- // ★ v7.32 IMAGE SIZE FIX: content-এর <img> ট্যাগ থেকে inline width/height ও
+  // ★ v7.39 EMPTY-BOX GAP FIX: মূল ছবির নিচে লেখা শুরুর আগের খালি বক্স
+ //   (লাল দাগ-ওয়ালা ফাঁক) সরানো — DOM-ভিত্তিক নিরাপদ ফিল্টার, ভেতরে
+ //   লেখা/ছবি/ভিডিও থাকা এলিমেন্ট কখনো স্পর্শ করে না।
+ if (function_exists('remove_empty_styled_boxes')) {
+     $content = remove_empty_styled_boxes($content);
+ }
+
+// ★ v7.32 IMAGE SIZE FIX: content-এর <img> ট্যাগ থেকে inline width/height ও
  //   style-এর সাইজ-প্রপার্টি সরিয়ে দেওয়া হচ্ছে — এডিটরে পেস্ট করা বিশাল ছবি
  //   অন্যথায় CSS-এর max-width/max-height সীমা override করে পুরো পর্দা দখল করত।
  $content = preg_replace_callback('/<img\b[^>]*>/i', function($m) {
@@ -3792,6 +4022,29 @@ foreach ($paragraphs as $i => $p) {
 }
 echo '<div class="single-content">' . bn_to_en_html($out) . '</div>';
 ?>
+<!-- ★ v7.40 EMPTY-BLOCK JS NET: সার্ভারে DOMDocument না থাকলেও যেন খালি বক্স/
+   খালি প্যারা বাদ না পড়ে না যায় সে জন্য ব্রাউজার-সাইডেও একবার পরিষ্কার —
+   শুধু whitespace/&nbsp; আছে এমন (লেখা/ছবি/ভিডিও-বিহীন) ব্লক সরানো হয়। -->
+<script>
+(function(){
+    var root = document.querySelector('.single-content');
+    if (!root) return;
+    var keep = 'img,iframe,video,audio,object,embed,canvas,svg,input,button,select,textarea,a,form';
+    var sel = 'p,div,span,table,figure,figcaption,blockquote,aside,section,article,h1,h2,h3,h4,h5,h6,ul,ol,li';
+    function clean(scope){
+        var nodes = scope.querySelectorAll(sel);
+        for (var i = nodes.length - 1; i >= 0; i--) {
+            var el = nodes[i];
+            if (el.querySelector(keep)) continue;
+            var t = (el.textContent || '').replace(/[\s\u00A0\u200B\u200C\u200D\uFEFF]+/g, '');
+            if (t === '') { el.parentNode && el.parentNode.removeChild(el); }
+        }
+    }
+    try { clean(root); } catch(e) {}
+    document.addEventListener('DOMContentLoaded', function(){ try { clean(root); } catch(e) {} });
+})();
+</script>
+
 <?php
 // ★ FIX: "ট্যাগ:" লেবেল সবসময় দেখাবে — ট্যাগ না থাকলেও লেবেল ফাঁকা থাকবে (blank)
 $sTags = !empty($singleNews['tags']) ? array_filter(array_map('trim', explode(',', $singleNews['tags']))) : [];
@@ -3955,7 +4208,7 @@ if ($page === 'home' && !$searchQuery && !$currentSub && !$currentCat && !$archY
     <?php elseif ($archYear && $archMonth): ?>
     <h2 class="sec-title">আর্কাইভ: <?= htmlspecialchars((($SITE_LANG === 'en') ? ($enMonths[$archMonth] ?? '') : ($bnMonths[$archMonth] ?? '')) . ' ' . $archYear) ?></h2>
     <?php elseif ($currentSub && $currentSubData): ?>
-    <h2 class="sec-title"><?= htmlspecialchars((mb_strtolower(trim($currentSubData['category_name'] ?? '')) === 'the country') ? ucfirst($currentSubData['name']) : $currentSubData['name']) ?></h2>
+    <h2 class="sec-title"><?= htmlspecialchars(en_label((mb_strtolower(trim($currentSubData['category_name'] ?? '')) === 'the country') ? ucfirst($currentSubData['name']) : $currentSubData['name'])) ?></h2>
     <?php elseif ($currentCat): ?>
     <h2 class="sec-title"><?= htmlspecialchars(en_label($currentCat)) ?></h2>
     <?php else: ?>

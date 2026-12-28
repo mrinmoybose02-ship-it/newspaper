@@ -373,12 +373,14 @@ if (typeof CKEDITOR !== 'undefined') {
             var src = 'https://www.youtube.com/embed/' + id + (startSec ? ('?start=' + startSec) : '');
             var frame = '<iframe src="' + src + '" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0;" allowfullscreen></iframe>';
             if (size === 'full') {
-                return '<div data-yt-video="1" data-yt-size="full" style="position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden; max-width: 100%; margin: 15px 0;">' + frame + '</div><p>&nbsp;</p>';
+                // ★ ফাঁকা জায়গা ফিক্স: আগে ভিডিওর পরে '<p>&nbsp;</p>' বসত — এম্বেডের
+                //   margin:15px-এর সাথে মিলে নিচে অনেক বড় ফাঁকা জায়গা জমাত। এখন আর যোগ হয় না।
+                return '<div data-yt-video="1" data-yt-size="full" style="position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden; max-width: 100%; margin: 15px 0;">' + frame + '</div>';
             }
             var w = (size === '480' || size === '640' || size === '800') ? parseInt(size, 10) : 560; // অটো = 560px
             return '<div style="max-width: ' + w + 'px; margin: 15px auto;">' +
                    '<div data-yt-video="1" data-yt-size="' + (size === 'full' ? 'full' : size) + '" style="position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden;">' + frame + '</div>' +
-                   '</div><p>&nbsp;</p>';
+                   '</div>';
         }
 
         // ---- লিংক লেখার সাথে সাথেই চেক: ID পেলে থাম্বনেইল দেখায় ----
@@ -2967,7 +2969,7 @@ function insertYoutubeToEditor() {
         var videoId = match[1];
         var html = '<div style="position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden; max-width: 100%; margin: 15px 0;">' +
                    '<iframe src="https://www.youtube.com/embed/' + videoId + '" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0;" allowfullscreen></iframe>' +
-                   '</div><p>&nbsp;</p>';
+                   '</div>'; // ★ ফাঁকা-জায়গা ফিক্স: পিছনের '<p>&nbsp;</p>' আর যোগ হয় না
         if (typeof CKEDITOR !== 'undefined' && CKEDITOR.instances.editor1) {
             CKEDITOR.instances.editor1.insertHtml(html);
             document.getElementById('ytUrlInput').value = '';
@@ -3015,14 +3017,14 @@ function insertSocialVideoToEditor() {
         var encodedUrl = encodeURIComponent(url);
         html = '<div style="position: relative; max-width: 100%; margin: 15px 0;">' +
                '<iframe src="https://www.facebook.com/plugins/video.php?height=400&href=' + encodedUrl + '&show_text=false&width=560" style="border:none;overflow:hidden;width:100%;height:400px;max-width:560px;display:block;margin:auto;" scrolling="no" frameborder="0" allowfullscreen></iframe>' +
-               '</div><p>&nbsp;</p>';
+               '</div>'; // ★ ফাঁকা-জায়গা ফিক্স: পিছনের '<p>&nbsp;</p>' আর যোগ হয় না
     } else if (isTwitter) {
         var match = url.match(/\/status\/(\d+)/);
         if (match && match[1]) {
             var tweetId = match[1];
             html = '<div style="position: relative; max-width: 100%; margin: 15px auto; text-align: center;">' +
                    '<iframe src="https://platform.twitter.com/embed/Tweet.html?id=' + tweetId + '" style="border:none;overflow:hidden;width:100%;max-width:550px;height:400px;display:block;margin:auto;" scrolling="no" frameborder="0" allowfullscreen></iframe>' +
-                   '</div><p>&nbsp;</p>';
+                   '</div>'; // ★ ফাঁকা-জায়গা ফিক্স: পিছনের '<p>&nbsp;</p>' আর যোগ হয় না
         } else {
             alert('Invalid Twitter URL. Make sure it includes /status/ID');
             return;
@@ -3041,7 +3043,7 @@ function insertSocialVideoToEditor() {
             html = '<div data-ig-wrap="1" style="position: relative; max-width: 760px; margin: 15px auto;">' +
                    '<iframe src="https://www.instagram.com/' + igType + '/' + igMatch[2] + '/embed" data-ig-auto="1" style="border:none;overflow:hidden;width:538px;max-width:100%;height:672px;display:block;margin:0 auto;transform-origin:top left;" scrolling="no" frameborder="0" allowfullscreen></iframe>' +
                    IG_EMBED_SCRIPT +
-                   '</div><p>&nbsp;</p>';
+                   '</div>'; // ★ ফাঁকা-জায়গা ফিক্স: পিছনের '<p>&nbsp;</p>' আর যোগ হয় না
         } else {
             alert('Invalid Instagram URL. Make sure it includes /p/CODE, /reel/CODE or /tv/CODE');
             return;
@@ -3202,7 +3204,150 @@ window.__igRepairDoc = function(doc) {
         __igTrimBlanks(gwrap, true);
         __igTrimBlanks(gwrap, false);
     }
+    // ★ ফিক্স-১ (left-align): এম্বেডের কেন্দ্রীভূত wrapper-div-এর ভেতরে আটকে থাকা
+    //   লেখা (যেমন "সূত্র: site.com") বের করে এনে wrapper-এর ঠিক পরে স্বাভাবিক
+    //   বাম-অ্যালাইনড অনুচ্ছেদে বসায়। লেখা wrapper-এর ভিতরে থাকলে সে সবসময়
+    //   কেন্দ্রের দিকে ঠেসে থাকে — JustifyLeft-ও তাকে বায়ে নিতে পারে না।
+    window.__ckUntrapTextFromEmbeds(doc);
+    window.__ckTrimDocBlanks(doc);
 };
+
+// ★ এম্বেড wrapper চেনার helper: wrapper-এর ভেতরে এম্বেড (iframe/ছবি) আছে কিনা।
+window.__ckNodeHasMedia = function(n) {
+    if (!n) return false;
+    if (n.nodeType === 1) {
+        if (/^(iframe|img|video|table)$/i.test(n.nodeName)) return true;
+        try { return !!n.querySelector('iframe,img,video,table'); } catch (e) { return false; }
+    }
+    return false;
+};
+window.__ckNodeHasText = function(n) {
+    if (!n) return false;
+    if (n.nodeType === 3) return !!String(n.nodeValue || '').replace(/\s|\u00a0/g, '');
+    if (n.nodeType === 1) return !!String(n.textContent || '').replace(/\s|\u00a0/g, '');
+    return false;
+};
+
+// ★ ফিক্স-১: এম্বেড wrapper-এর ভেতরে আটকে থাকা লেখা বের করে wrapper-এর ঠিক পরে
+//   একটাই স্বাভাবিক বাম-অ্যালাইনড <p> বানায়। লেখা wrapper-এর ভেতরে থাকলে
+//   কেন্দ্রীভূত বক্সের ঠেসে মাঝ-বরাবর দেখায় — JustifyLeft-ও বায়ে আনতে
+//   পারে না (লেখা আসলে বক্সের ভেতরেই বামে বসে আছে)। লেখা বক্সের বাইরে
+//   স্বাভাবিক অনুচ্ছেদে গেলে JustifyLeft/Right সবই আবার কাজ করে।
+window.__ckUntrapTextFromEmbeds = function(doc) {
+    if (!doc || !doc.querySelectorAll || !doc.body) return;
+    var wraps = doc.querySelectorAll('div');
+    for (var i = 0; i < wraps.length; i++) {
+        var w = wraps[i];
+        if (!w || w.nodeType !== 1) continue;
+        // ভেতরে এম্বেড/মিডিয়া আছে এমন wrapper দরকার — না থাকলে এখানে কিছু বোঝার নেই
+        var hasMedia = window.__ckNodeHasMedia(w);
+        if (!hasMedia) continue;
+        // wrapper-এর চারপাশের div-ও আসল এম্বেড-বাহক কিনা (data-* চিহ্ন বা ভেতরে iframe)
+        var isEmbedWrap = false;
+        try {
+            isEmbedWrap = w.hasAttribute('data-ig-wrap') || w.hasAttribute('data-yt-video') ||
+                          w.hasAttribute('data-fb-photo') || !!w.querySelector('iframe');
+        } catch (e) { isEmbedWrap = false; }
+        if (!isEmbedWrap) continue;
+        // ভেতরের যে child-রা আসল এম্বেড-বক্স/মিডিয়া নয় কিন্তু লেখা আছে — সেগুলো বের করি
+        try {
+            var move = [];
+            var kids = w.childNodes;
+            for (var k = 0; k < kids.length; k++) {
+                var n = kids[k];
+                if (window.__ckNodeHasMedia(n)) continue;     // এম্বেড-বক্স — থাকবে
+                if (!window.__ckNodeHasText(n)) continue;     // শুধু-শূন্য নোড — থাকবে না, ছুঁয়েও না
+                move.push(n);
+            }
+            if (!move.length) continue;
+            var p = doc.createElement('p');
+            p.setAttribute('style', 'text-align:left;');
+            for (var m = 0; m < move.length; m++) {
+                // childNodes-এর নোডগুলো appendChild করলে জায়গা থেকে সরে নিজেই p-তে ঢোকে যায়
+                if (move[m].nodeType === 3) { p.appendChild(doc.createTextNode(String(move[m].nodeValue || ''))); w.removeChild(move[m]); }
+                else { p.appendChild(move[m]); }
+            }
+            w.parentNode.insertBefore(p, w.nextSibling);
+        } catch (e) {}
+    }
+};
+
+// ★ ফিক্স-২ (নিচের ফাঁকা জায়গা): এম্বেড বসানোর পর যেসব ফাঁকা জিনিস জমে — সব মুছে দেয়।
+//   ১) প্রতিটি এম্বেড wrapper-এর ঠিক আগে/পরের ফাঁকা লাইন (<p>&nbsp;</p> / <p><br></p>)
+//   ২) ভেতরে কিছুই নেই এমন মৃত wrapper-div (শুধু ফাঁকা লেখা/&nbsp; ছিল — এমবেড সরে
+//      গেলে ফাঁকা বক্স রয়ে গিয়েছিল, বক্সটাই স্ক্রিনে সাদা ফাঁকা জায়গা দেখাত)
+//   ৩) লেখার শেষে জমা সব ফাঁকা লাইন — এমনকি body-র একদম শেষ লাইনও
+//   এটা পুরনো আর্টিকেল খুললেই চলে — একবার সেভ করলে সাইটেও ফাঁকা জায়গা যায়।
+window.__ckBlankPara = function(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (!/^(p|div|h[1-6])$/i.test(el.nodeName)) return false;
+    try { if (el.querySelector('img,iframe,table,ul,ol,video,object,embed,a')) return false; } catch (e) {}
+    return !String(el.textContent || '').replace(/\s|\u00a0/g, '');
+};
+window.__ckTrimDocBlanks = function(doc) {
+    if (!doc || !doc.body) return;
+    // ১) এম্বেড wrapper-গুলোর দুপাশের ফাঁকা লাইন
+    try {
+        var wraps = doc.querySelectorAll('[data-ig-wrap],[data-yt-video],[data-fb-photo],div');
+        for (var i = 0; i < wraps.length; i++) {
+            var w = wraps[i];
+            if (w.nodeType !== 1) continue;
+            if (String(w.nodeName).toLowerCase() !== 'div') continue;
+            var isEmbedWrap = false;
+            try { isEmbedWrap = w.hasAttribute('data-ig-wrap') || w.hasAttribute('data-yt-video') || w.hasAttribute('data-fb-photo') || !!w.querySelector('iframe'); } catch (e2) {}
+            if (!isEmbedWrap) continue;
+            __ckTrimSiblings(w, true);
+            __ckTrimSiblings(w, false);
+        }
+    } catch (e) {}
+    // ২) মৃত wrapper-div: ভেতরে এম্বেড/ছবি/টেবিল নেই, আসল লেখাও নেই — শুধু &nbsp;/ফাঁকা
+    try {
+        var divs = doc.querySelectorAll('div');
+        for (var d2 = 0; d2 < divs.length; d2++) {
+            var dv = divs[d2];
+            if (dv.nodeType !== 1) continue;
+            try { if (dv.querySelector('iframe,img,table,ul,ol,video,object,embed,a')) continue; } catch (e3) {}
+            if (String(dv.textContent || '').replace(/\s|\u00a0/g, '')) continue; // আসল লেখা আছে — থাক
+            // খালি শুধু-ফাঁকা div — বার বার &nbsp; দিয়ে ভরা হলে সেটাও মৃত বক্স
+            if (dv.parentNode) dv.parentNode.removeChild(dv);
+        }
+    } catch (e) {}
+    // ৩) লেখার একদম শেষে জমা সব ফাঁকা লাইন — শেষ সত্যিকারের লেখা/এম্বেড পাওয়া পর্যন্ত পেছন থেকে মুছি
+    try {
+        var last = doc.body.lastChild;
+        while (last) {
+            if (last.nodeType === 3) {
+                if (!String(last.nodeValue || '').replace(/\s|\u00a0/g, '')) {
+                    var prev1 = last.previousSibling;
+                    doc.body.removeChild(last);
+                    last = prev1;
+                    continue;
+                }
+                break;
+            }
+            if (window.__ckBlankPara(last)) {
+                var prev2 = last.previousSibling;
+                if (last.parentNode) last.parentNode.removeChild(last);
+                last = prev2;
+                continue;
+            }
+            break;
+        }
+    } catch (e) {}
+};
+function __ckTrimSiblings(anchor, dirNext) {
+    var n = dirNext ? anchor.nextSibling : anchor.previousSibling;
+    while (n) {
+        if (n.nodeType === 3 && !String(n.nodeValue || '').replace(/\s|\u00a0/g, '')) { n = dirNext ? n.nextSibling : n.previousSibling; continue; }
+        if (window.__ckBlankPara(n)) {
+            var keep = dirNext ? n.nextSibling : n.previousSibling;
+            if (n.parentNode) n.parentNode.removeChild(n);
+            n = keep;
+            continue;
+        }
+        break;
+    }
+}
 window.__igFitDoc = function(doc) {
     if (!doc || !doc.defaultView || doc.defaultView.__igFit) return;
     doc.defaultView.__igFit = 1;

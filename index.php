@@ -1483,6 +1483,31 @@ if (!function_exists('loadSettings')) {
     }
 }
 
+// ★ FIX v7.34 — ARCHIVE LOCATION SWITCHES (admin_dashboard.php → Home Page Panels):
+//   admin panel-এর "Home Page Panels" সেকশনে এখন আর্কাইভের ৩টা SEPARATE সুইচ আছে:
+//     ১) archive_nav_bar    → নেভিগেশন বারের "আর্কাইভ" মেনু
+//     ২) archive_home_page  → হোম পেজে আর্কাইভ ক্যাটাগরি প্যানেল
+//     ৩) archive_sidebar   → বাম সাইডবারের "বিভাগসমূহ" লিস্টে আর্কাইভ ক্যাটাগরি
+//   (ফুটারের বিভাগসমূহ-ও সাইডবার সুইচ মেনে চলে — দুটোই ক্যাটাগরি লিস্ট।)
+//   site_settings-এ '1'/'0' সেভ হয়। key না থাকলে ডিফল্ট: nav=ON, home=OFF, sidebar=ON
+//   (হোম প্যানেলে আর্কাইভ এর আগেও চাওয়া হয়নি — তাই ডিফল্ট OFF)।
+if (!function_exists('archive_location_flags')) {
+    function archive_location_flags($pdo) {
+        $flags = ['nav_bar' => true, 'home_page' => false, 'sidebar' => true]; // ডিফল্ট
+        try {
+            $vals = loadSettings($pdo, ['archive_nav_bar', 'archive_home_page', 'archive_sidebar']);
+        } catch (Exception $e) {
+            return $flags; // টেবিল/query-তে সমস্যা → ডিফল্ট
+        }
+        if (is_array($vals)) {
+            if (($vals['archive_nav_bar'] ?? '') !== '')    { $flags['nav_bar']   = ($vals['archive_nav_bar'] === '1'); }
+            if (($vals['archive_home_page'] ?? '') !== '')  { $flags['home_page'] = ($vals['archive_home_page'] === '1'); }
+            if (($vals['archive_sidebar'] ?? '') !== '')    { $flags['sidebar']   = ($vals['archive_sidebar'] === '1'); }
+        }
+        return $flags;
+    }
+}
+
 if (!function_exists('formatDateI18n')) {
     function formatDateI18n($dateStr) {
         $bn = ['০','১','২','৩','৪','৫','৬','৭','৮','৯'];
@@ -1812,7 +1837,6 @@ try {
 //   category_id পরিবর্তন হবে না।
 $__phpNow = date('Y-m-d H:i:s');                    // current IST time
 $__php30DaysAgo = date('Y-m-d H:i:s', strtotime('-30 days'));  // 30 days ago IST
-$__php10DaysAgo = date('Y-m-d H:i:s', strtotime('-10 days'));  // 10 days ago IST (breaking news only)
 // =====================================================
 
  $currentCat = $_GET['cat'] ?? '';
@@ -1842,10 +1866,38 @@ if ($currentCat !== '' && !empty($__canonicalCatMap)) {
         $currentCat = $__canonicalCatMap[$__reqCatKey]['name'];
     }
 }
+// ★ FIX v7.34 — ARCHIVE LOCATION SWITCHES: admin_dashboard.php-এর "Home Page
+//   Panels" সেকশনের ৩টা আলাদা সুইচ থেকে আর্কাইভ কোথায় দেখাবে তা ঠিক হয়:
+//   $ARCHIVE_NAV_BAR (নেভ বার মেনু) / $ARCHIVE_HOME_PAGE (হোম প্যানেল) /
+//   $ARCHIVE_SIDEBAR (বাম সাইডবার + ফুটারের ক্যাটাগরি লিস্ট)।
+//   ★ আর্কাইভ পেজ (?y=&m= মাস-ভিউ / ?cat=আর্কাইভ) তখনই খোলা থাকে যখন অন্তত
+//   একটা লোকেশন সুইচ ON — সবগুলো OFF হলে সেগুলোও হোম ভিউ হয়ে যায়।
+ $__archiveLocs = archive_location_flags($pdo);
+ $ARCHIVE_NAV_BAR   = $__archiveLocs['nav_bar'];
+ $ARCHIVE_HOME_PAGE = $__archiveLocs['home_page'];
+ $ARCHIVE_SIDEBAR   = $__archiveLocs['sidebar'];
+ $ARCHIVE_ANY = ($ARCHIVE_NAV_BAR || $ARCHIVE_HOME_PAGE || $ARCHIVE_SIDEBAR);
+// ★ v7.36 — ভিডিও সংবাদ লোকেশন সুইচ (admin → Home Page Panels):
+//   videos_nav_bar → nav-এর "ভিডিও" মেনু / videos_home_page → হোমের ভিডিও সেকশন
+//   (home_cat_panels-এর 'videos_section' দিয়েই চলে — নিচে $showHomeVideos) /
+//   videos_sidebar → বাম সাইডবার (এখন সাইডবারে ভিডিও ব্লক নেই — ভবিষ্যতে ব্লক এলে এই ফ্ল্যাগ মানবে)।
+//   key না থাকলে ডিফল্ট ON।
+ $VIDEOS_NAV_BAR = true; $VIDEOS_SIDEBAR = true;
+try {
+    $__vidLoc = loadSettings($pdo, ['videos_nav_bar', 'videos_sidebar']);
+    if (is_array($__vidLoc)) {
+        if (($__vidLoc['videos_nav_bar'] ?? '') !== '') $VIDEOS_NAV_BAR = ($__vidLoc['videos_nav_bar'] === '1');
+        if (($__vidLoc['videos_sidebar'] ?? '') !== '') $VIDEOS_SIDEBAR = ($__vidLoc['videos_sidebar'] === '1');
+    }
+} catch (Exception $e) {}
+
  $searchQuery = trim($_GET['q'] ?? '');
  $currentSub = isset($_GET['sub']) ? (int)$_GET['sub'] : 0;
- $archYear = isset($_GET['y']) ? (int)$_GET['y'] : 0;
- $archMonth = isset($_GET['m']) ? (int)$_GET['m'] : 0;
+// ★ v7.34: সব লোকেশন সুইচ OFF হলে ?y=&m= প্যারামিটার বাতিল — সাধারণ হোম ভিউ দেখাবে
+ $archYear = ($ARCHIVE_ANY && isset($_GET['y'])) ? (int)$_GET['y'] : 0;
+ $archMonth = ($ARCHIVE_ANY && isset($_GET['m'])) ? (int)$_GET['m'] : 0;
+// ★ v7.34: সব লোকেশন সুইচ OFF হলে ?cat=আর্কাইভ URL-টাও হোম ভিউ হিসাবে দেখাবে (variant নাম ধরতে cat_norm_key)
+if (!$ARCHIVE_ANY && cat_norm_key($currentCat) === cat_norm_key('আর্কাইভ')) { $currentCat = ''; }
 // ★ v7.26 FIX: চলতি মাস (বা ভবিষ্যতের মাস) কখনো আর্কাইভে দেখাবে না — মাস শেষ হওয়ার পরই কেবল
 //   সেই মাসের খবর আর্কাইভ ভিউতে যাবে। ?y=&m= দিয়ে চলতি/ভবিষ্যতের মাস চাওয়া হলে প্যারামিটার
 //   বাতিল হবে এবং সাধারণ ভিউ দেখাবে। (নভেম্বর শেষ না হওয়া পর্যন্ত ?y=2026&m=11 আর্কাইভ নয়)
@@ -1870,7 +1922,7 @@ if ($currentSub) {
 // কখনোই দেখাবে না — অ্যাডমিন ভুলে নতুন খবর আর্কাইভ ক্যাটাগরিতে দিলেও না (30 days na hole আর্কাইভ e jabe na)。
 // NEVER show future-dated news.
  $show_all_news = isset($_COOKIE['show_all_news']) && $_COOKIE['show_all_news'] === 'yes';
- $is_archive_cat = ($currentCat === 'আর্কাইভ');
+ $is_archive_cat = (cat_norm_key($currentCat) === cat_norm_key('আর্কাইভ')); // ★ v7.32: variant নামও ধরতে cat_norm_key (আগে exact match ছিল)
  $is_archive_view = $is_archive_cat || ($archYear > 0); // ?y=&m= মাস-ভিউগুলোও আর্কাইভের অংশ
 // ★ $__phpNow and $__php30DaysAgo already defined above (before auto-archive block)
 // Using PHP-computed timestamps (IST) instead of MySQL NOW() to avoid timezone mismatch
@@ -1894,16 +1946,19 @@ if ($show_all_news) {
 
 // Archive Dropdown ★ v7.26 FIX: শুধু শেষ হয়ে যাওয়া মাস দেখাবে — চলতি মাস মাস শেষ না হওয়া পর্যন্ত
 //   ড্রপডাউনে দেখাবে না (v7.21-এর "সব মাস" নিয়ম বদলে গেল; নভেম্বর শেষ হলে ডিসেম্বর থেকে দেখা যাবে)
+// ★ v7.34: nav-bar সুইচ OFF থাকলে ড্রপডাউনের জন্য query চলবেই না — $archiveDates খালি থাকবে
  $archiveDates = [];
-try {
-    $archStmt = $pdo->query("SELECT YEAR(n.created_at) as y, MONTH(n.created_at) as m FROM news n WHERE n.status = 'published' GROUP BY y, m ORDER BY y DESC, m DESC");
-    $archiveDates = $archStmt->fetchAll(PDO::FETCH_ASSOC);
-    // ★ v7.26 FIX: চলতি মাস ও ভবিষ্যতের মাস ড্রপডাউন থেকে বাদ (PHP time = Asia/Kolkata)
-    $archiveDates = array_values(array_filter($archiveDates, function ($ad) use ($__arcCurY, $__arcCurM) {
-        $ay = (int)$ad['y']; $am = (int)$ad['m'];
-        return ($ay < $__arcCurY) || ($ay === $__arcCurY && $am < $__arcCurM);
-    }));
-} catch (Exception $e) {}
+if ($ARCHIVE_NAV_BAR) {
+    try {
+        $archStmt = $pdo->query("SELECT YEAR(n.created_at) as y, MONTH(n.created_at) as m FROM news n WHERE n.status = 'published' GROUP BY y, m ORDER BY y DESC, m DESC");
+        $archiveDates = $archStmt->fetchAll(PDO::FETCH_ASSOC);
+        // ★ v7.26 FIX: চলতি মাস ও ভবিষ্যতের মাস ড্রপডাউন থেকে বাদ (PHP time = Asia/Kolkata)
+        $archiveDates = array_values(array_filter($archiveDates, function ($ad) use ($__arcCurY, $__arcCurM) {
+            $ay = (int)$ad['y']; $am = (int)$ad['m'];
+            return ($ay < $__arcCurY) || ($ay === $__arcCurY && $am < $__arcCurM);
+        }));
+    } catch (Exception $e) {}
+}
  $bnMonths = [1=>'জানুয়ারি', 2=>'ফেব্রুয়ারি', 3=>'মার্চ', 4=>'এপ্রিল', 5=>'মে', 6=>'জুন', 7=>'জুলাই', 8=>'আগস্ট', 9=>'সেপ্টেম্বর', 10=>'অক্টোবর', 11=>'নভেম্বর', 12=>'ডিসেম্বর'];
  // ★ v7.24: English month names for archive dropdown/page in EN mode
  $enMonths = [1=>'January', 2=>'February', 3=>'March', 4=>'April', 5=>'May', 6=>'June', 7=>'July', 8=>'August', 9=>'September', 10=>'October', 11=>'November', 12=>'December'];
@@ -1964,9 +2019,6 @@ if (!function_exists('news_related_cat_sql')) {
         return "c.name = ?";
     }
 }
-
-// Breaking News: Valid for 10 days only (older breaking news will not show), no future dates
- $breakingData = array_map(function($b){ return ['id'=>$b['id'],'text'=>$b['text'],'time'=>$b['created_at']]; }, $pdo->query("SELECT * FROM breaking_news WHERE created_at >= '{$__php10DaysAgo}' ORDER BY created_at DESC")->fetchAll());
 
 // ====== PERFORMANCE FIX: Fetch Latest News ID directly instead of loading all news ======
 // ★ v6.6: id + title দুটোই নেওয়া হচ্ছে — পেজ লোডেই সর্বশেষ খবরের পপ-আপ দেখানোর জন্য।
@@ -2117,7 +2169,30 @@ try {
 } catch (Exception $e) {}
 // =====================================================
 
- $navInlineCats = array_slice(array_column($categories, 'name'), 0, 5);
+// ★ v7.36 — CATEGORY LOCATION SWITCHES (admin_dashboard.php → Home Page Panels):
+//   admin-এ প্রতিটি ক্যাটাগরির জন্য ৩টা আলাদা সুইচ (আর্কাইভের মতো): nav_bar / home_page / sidebar।
+//   site_settings key 'cat_locations' = JSON {"<cat_id>":{"nav_bar":"1|0","home_page":"1|0","sidebar":"1|0"}}
+//   • nav_bar   → নেভিগেশন বারের ক্যাটাগরি মেনু
+//   • home_page → হোম প্যানেল (admin এটি পুরনো home_cat_panels লিস্টেও মিরর করে — উপরের কোড সেটাই পড়ে)
+//   • sidebar   → বাম সাইডবারের "বিভাগসমূহ" + ফুটারের "বিভাগসমূহ" লিস্ট
+//   key/মান না থাকলে ডিফল্ট: সব ON (আগের আচরণের মতো)। আর্কাইভের নিজস্ব archive_* key আলাদা — এখানে স্পর্শ হয় না।
+ $__catLocs = [];
+try {
+    $__clSet = loadSettings($pdo, ['cat_locations']);
+    if (is_array($__clSet)) { $__catLocs = json_decode($__clSet['cat_locations'] ?? '{}', true); }
+} catch (Exception $e) { $__catLocs = []; }
+if (!is_array($__catLocs)) $__catLocs = [];
+if (!function_exists('cat_location_on')) {
+    /** ক্যাটাগরি একটি লোকেশনে দেখাবে কি না — 'nav_bar' | 'sidebar' ('home_page' home_cat_panels দিয়েই চলে)। */
+    function cat_location_on($catLocs, $catId, $which) {
+        $cid = (string)$catId;
+        if (!isset($catLocs[$cid]) || !is_array($catLocs[$cid]) || !isset($catLocs[$cid][$which])) return true; // সেভ না হলে → ON
+        return ($catLocs[$cid][$which] === '1');
+    }
+}
+ $__navCats = array_values(array_filter($categories, function ($c) use ($__catLocs) { return cat_location_on($__catLocs, $c['id'], 'nav_bar'); }));
+ $__sbCats  = array_values(array_filter($categories, function ($c) use ($__catLocs) { return cat_location_on($__catLocs, $c['id'], 'sidebar'); }));
+ $navInlineCats = array_slice(array_column($__navCats, 'name'), 0, 5);
  $singleNews = null; $related = []; $displayFeatured = []; $pagedGrid = []; $totalGrid = 0; $totalPages = 1; $currentPage = 1;
 
  $panelDefaults = [
@@ -2144,11 +2219,6 @@ try {
     if (in_array('videos_section', $activeCatIds)) $showHomeVideos = true;
     if (in_array('latest_news_section', $activeCatIds)) $showLatestNews = true;
 
-    // ====== Breaking News Speed Controller — load from DB (set in Admin Dashboard) ======
-    $brkSpeedSettings = loadSettings($pdo, ['breaking_news_speed']);
-    $breakingNewsSpeed = (int)($brkSpeedSettings['breaking_news_speed'] ?? 45);
-    if ($breakingNewsSpeed < 10) $breakingNewsSpeed = 10;
-    if ($breakingNewsSpeed > 180) $breakingNewsSpeed = 180;
     $numericCatIds = array_filter($activeCatIds, 'is_numeric');
     if (!empty($numericCatIds)) {
         $inQuery = implode(',', array_fill(0, count($numericCatIds), '?'));
@@ -2156,6 +2226,7 @@ try {
         $catStmt->execute($numericCatIds);
         $activeCatNames = $catStmt->fetchAll(PDO::FETCH_COLUMN);
         foreach ($activeCatNames as $hpName) {
+            if (cat_norm_key($hpName) === cat_norm_key('আর্কাইভ')) { continue; } // ★ v7.34: আর্কাইভ পুরোনো selected-id থেকে আসবে না — হোম প্যানেল এখন শুধু নিজের সুইচ দিয়ে (নিচে)
             $homeCatPanels[] = ['name' => $hpName, 'icon' => $panelDefaults[$hpName]['icon'] ?? 'fa-folder', 'color' => $panelDefaults[$hpName]['color'] ?? '#B71C1C'];
         }
     }
@@ -2165,6 +2236,11 @@ if (empty($homeCatPanels)) {
     foreach (['জাতীয়', 'আন্তর্জাতিক', 'খেলাধুলা', 'বিনোদন'] as $defName) {
         $homeCatPanels[] = ['name' => $defName, 'icon' => $panelDefaults[$defName]['icon'] ?? 'fa-folder', 'color' => $panelDefaults[$defName]['color'] ?? '#B71C1C'];
     }
+}
+// ★ v7.34: "আর্কাইভ — হোম পেজ" সুইচ ON হলে হোম প্যানেল হিসেবে আর্কাইভ যোগ হবে
+//   (OFF/ডিফল্ট = আর্কাইভ হোম প্যানেলে থাকবে না — আগের চাওয়া অনুযায়ী)
+if ($ARCHIVE_HOME_PAGE) {
+    $homeCatPanels[] = ['name' => 'আর্কাইভ', 'icon' => 'fa-clock-rotate-left', 'color' => '#8A6D3B'];
 }
 
  $homePanelData = [];
@@ -2495,15 +2571,6 @@ if (file_exists($nseCacheFile)) {
  $placeholderImg = "data:image/svg+xml," . urlencode("<svg xmlns='http://www.w3.org/2000/svg' width='400' height='250'><rect width='400' height='250' fill='%23e8e4de'/><text x='50%25' y='50%25' dominant-baseline='middle' text-anchor='middle' fill='%23999' font-family='sans-serif' font-size='14'>ছবি</text></svg>");
  $placeholderImgSm = "data:image/svg+xml," . urlencode("<svg xmlns='http://www.w3.org/2000/svg' width='120' height='90'><rect width='120' height='90' fill='%23e8e4de'/><text x='50%25' y='50%25' dominant-baseline='middle' text-anchor='middle' fill='%23999' font-family='sans-serif' font-size='10'>ছবি</text></svg>");
 
- $breakingItems = []; foreach ($breakingData as $bi) {
-     $biText = $bi['text'];
-     // ★ English mode: translate breaking news text via bn_to_en()
-     if (!empty($GLOBALS['SITE_LANG']) && $GLOBALS['SITE_LANG'] === 'en' && function_exists('bn_to_en')) {
-         $biText = bn_to_en($biText);
-     }
-     $breakingItems[] = '<span>' . htmlspecialchars($biText) . '</span>';
- }
- $breakingTrackHTML = !empty($breakingItems) ? implode('', $breakingItems) . implode('', $breakingItems) : '';
  $nseItems = []; foreach ($nseData as $ni) { if (!$ni['fetched']) continue; $cls = $ni['change'] >= 0 ? 'nse-up' : 'nse-down'; $sign = $ni['change'] >= 0 ? '+' : ''; $nseItems[] = '<div class="nse-si"><span class="nse-sym">' . htmlspecialchars($ni['short']) . '</span><span class="nse-pr">' . number_format($ni['price'], 2) . '</span><span class="nse-chg ' . $cls . '">' . $sign . number_format($ni['change'], 2) . ' (' . $sign . number_format($ni['changePct'], 2) . '%)</span></div>'; }
  $nseTrackHTML = !empty($nseItems) ? implode('', $nseItems) . implode('', $nseItems) : '';
 
@@ -2786,15 +2853,6 @@ a{color:inherit;text-decoration:none}img{max-width:100%;display:block}
 .lang-dropdown.open{display:block}
 .lang-dropdown a{display:block;padding:8px 15px;font-size:12px;color:#333;text-decoration:none;transition:background .2s}
 .lang-dropdown a:hover{background:#f0f0f0}
-
-.breaking-bar{background:var(--red-dark);color:#fff;overflow:hidden;white-space:nowrap;height:42px;display:flex;align-items:center;position:relative}
-.breaking-bar::before{content:'';position:absolute;left:0;top:0;bottom:0;width:110px;background:linear-gradient(to right,var(--red-dark) 0%,var(--red-dark) 25%,rgba(127,0,0,0.4) 60%,transparent 100%);z-index:3;pointer-events:none}
-.breaking-bar::after{content:'';position:absolute;right:0;top:0;bottom:0;width:50px;background:linear-gradient(to left,var(--red-dark) 0%,transparent 100%);z-index:3;pointer-events:none}
-.breaking-label{background:var(--gold);color:#000;padding:0 16px;font-weight:700;font-size:12px;height:100%;display:flex;align-items:center;justify-content:center;flex-shrink:0;letter-spacing:.5px;position:relative;z-index:5;box-shadow:4px 0 10px rgba(127,0,0,0.45);align-self:stretch}
-.breaking-track{display:flex;align-items:center;height:100%;width:max-content;animation:bts <?= (int)$breakingNewsSpeed ?>s linear infinite;padding-left:55px;will-change:transform;position:relative;z-index:1;font-family:'Noto Serif Bengali','Hind Siliguri',sans-serif}
-.breaking-track span{padding:0 40px;font-size:15px;font-weight:700;white-space:nowrap;display:inline-flex;align-items:center;line-height:1.6;font-family:'Noto Serif Bengali','Hind Siliguri',sans-serif;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-rendering:optimizeLegibility;letter-spacing:.3px;text-shadow:0 0 1px rgba(255,255,255,.45)}
-@keyframes bts{0%{transform:translateX(0)}100%{transform:translateX(-50%)}}
-.breaking-bar:hover .breaking-track{animation-play-state:paused}
 
 /* ====== HEADER WITH DYNAMIC PENDULUM LOGO ====== */
 .kol-header{text-align:center;padding:30px 0 15px;border-bottom:3px solid var(--red);background:#fff;position:relative;overflow:visible}
@@ -3582,12 +3640,7 @@ $EPAPER_URL = 'epaper.php';
 </div>
 </div>
 
-<?php if (!empty($breakingTrackHTML)): ?>
-<div class="breaking-bar">
-<div class="breaking-label"><i class="fas fa-bolt"></i> <?= ($SITE_LANG === 'en') ? 'Breaking' : 'ব্রেকিং' ?></div>
-<div class="breaking-track"><?= $breakingTrackHTML ?></div>
-</div>
-<?php endif; ?>
+<?php /* ★ Breaking News ticker — code moved to breaking-news.php (same folder) */ include __DIR__ . '/breaking-news.php'; ?>
 
 <header class="kol-header">
     <div class="container">
@@ -3633,8 +3686,10 @@ $EPAPER_URL = 'epaper.php';
 <div class="container">
 <a href="?" class="kn-link kn-home"><i class="fas fa-home"></i> হোম</a>
 <div class="kn-sep"></div>
+<?php if ($VIDEOS_NAV_BAR): // ★ v7.36: "ভিডিও সংবাদ — নেভিগেশন বার" সুইচ OFF → nav-এর ভিডিও মেনু দেখাবে না ?>
 <a href="?page=videos" class="kn-link<?= ($page === 'videos' || $page === 'video') ? ' active' : '' ?>"><i class="fas fa-video"></i> ভিডিও</a>
 <div class="kn-sep"></div>
+<?php endif; ?>
 <a href="<?= htmlspecialchars($EPAPER_URL) ?>" class="kn-link" target="_blank" rel="noopener"><i class="far fa-newspaper"></i> ই-পেপার</a>
 <div class="kn-sep"></div>
 <?php foreach ($navInlineCats as $nci): ?>
@@ -3660,6 +3715,7 @@ $EPAPER_URL = 'epaper.php';
 <?php endif; ?>
 <?php endforeach; ?>
 
+<?php if ($ARCHIVE_NAV_BAR): // ★ v7.34: "আর্কাইভ — নেভিগেশন বার" সুইচ OFF → nav-এর আর্কাইভ মেনু দেখাবে না ?>
 <div class="kn-sep"></div>
 <div class="kn-inline" id="archiveMenu">
     <a href="#" class="kn-link" onclick="event.preventDefault()"><i class="fas fa-clock-rotate-left"></i> আর্কাইভ</a>
@@ -3681,6 +3737,7 @@ $EPAPER_URL = 'epaper.php';
         <?php endif; ?>
     </div>
 </div>
+<?php endif; // ★ v7.34: nav-bar সুইচ OFF → উপরের আর্কাইভ মেনু block লুকানো ?>
 
 <div class="kn-sep"></div>
 <button class="kn-more-btn" id="knMoreBtn"><i class="fas fa-th"></i> আরও <i class="fas fa-chevron-down"></i></button>
@@ -3690,7 +3747,7 @@ $EPAPER_URL = 'epaper.php';
 </div>
 <div class="kn-panel" id="knPanel">
 <?php $__knRenderedCats = []; // ★ v7.28 render-guard: একই ক্যাটাগরি এই dropdown-এ দুবার render হবে না ?>
-<?php foreach ($categories as $cat): $cn = $cat['name']; if (isset($__knRenderedCats[cat_norm_key($cn)])) continue; $__knRenderedCats[cat_norm_key($cn)] = true; $cIcon = $navCatIcons[$cn] ?? 'fa-folder'; $cSubs = $catSubcategories[$cn] ?? []; $cHasSubs = !empty($cSubs); $cActive = ($currentCat === $cn && !$currentSub); $cPostCNT = $catPostCounts[$cn] ?? 0; if (in_array($cn, $navInlineCats)) continue; if ($cn === 'আর্কাইভ') continue; ?>
+<?php /* ★ v7.36: nav_bar সুইচ OFF ক্যাটাগরি $__navCats-এই নেই */ foreach ($__navCats as $cat): $cn = $cat['name']; if (isset($__knRenderedCats[cat_norm_key($cn)])) continue; $__knRenderedCats[cat_norm_key($cn)] = true; $cIcon = $navCatIcons[$cn] ?? 'fa-folder'; $cSubs = $catSubcategories[$cn] ?? []; $cHasSubs = !empty($cSubs); $cActive = ($currentCat === $cn && !$currentSub); $cPostCNT = $catPostCounts[$cn] ?? 0; if (in_array($cn, $navInlineCats)) continue; if ($cn === 'আর্কাইভ') continue; ?>
 <div class="kn-pl-link<?= $cActive ? ' active' : '' ?><?= $cHasSubs ? ' has-psubs' : '' ?>" data-pcat="<?= htmlspecialchars(en_label($cn)) ?>">
 <div class="kpi"><i class="fas <?= $cIcon ?>"></i></div>
 <a href="?cat=<?= urlencode($cn) ?>" class="kpn"><?= htmlspecialchars(en_label($cn)) ?></a>
@@ -3724,7 +3781,7 @@ $EPAPER_URL = 'epaper.php';
 <h3><i class="fas fa-layer-group"></i> বিভাগসমূহ</h3>
 <ul class="sb-cat-list">
 <?php $__sbRenderedCats = []; // ★ v7.28 render-guard: সাইডবার লিস্টে একই ক্যাটাগরি দুবার নয় ?>
-<?php foreach ($categories as $cat): $cn = $cat['name']; if (isset($__sbRenderedCats[cat_norm_key($cn)])) continue; $__sbRenderedCats[cat_norm_key($cn)] = true; $cIcon = $navCatIcons[$cn] ?? 'fa-folder'; $cSubs = $catSubcategories[$cn] ?? []; $cHasSubs = !empty($cSubs); $cActive = ($currentCat === $cn && !$currentSub); $cCnt = $catPostCounts[$cn] ?? 0; ?>
+<?php /* ★ v7.36: sidebar সুইচ OFF ক্যাটাগরি $__sbCats-এই নেই */ foreach ($__sbCats as $cat): $cn = $cat['name']; if (isset($__sbRenderedCats[cat_norm_key($cn)])) continue; $__sbRenderedCats[cat_norm_key($cn)] = true; if (!$ARCHIVE_SIDEBAR && cat_norm_key($cn) === cat_norm_key('আর্কাইভ')) continue; /* ★ v7.34: "আর্কাইভ — বাম সাইডবার" সুইচ OFF → সাইডবারে আর্কাইভ ক্যাটাগরি বাদ (variant নামও ধরতে cat_norm_key) */ $cIcon = $navCatIcons[$cn] ?? 'fa-folder'; $cSubs = $catSubcategories[$cn] ?? []; $cHasSubs = !empty($cSubs); $cActive = ($currentCat === $cn && !$currentSub); $cCnt = $catPostCounts[$cn] ?? 0; ?>
 <li class="sb-ci<?= $cHasSubs ? ' has-subs' : '' ?>">
 <a href="?cat=<?= urlencode($cn) ?>" class="<?= $cActive ? 'active' : '' ?>"><i class="fas <?= $cIcon ?>"></i><span><?= htmlspecialchars(en_label($cn)) ?></span><?php $__uCnt = $catUnreadCounts[$cn] ?? 0; if ($__uCnt > 0): ?><span class="sb-unread" title="নতুন সংবাদ"><?= $__uCnt ?></span><?php elseif ($cCnt > 0): ?><span class="sb-cc" title="মোট সংবাদ"><?= $cCnt ?></span><?php endif; ?></a>
 <?php if ($cHasSubs): ?><span class="sb-st" data-stog="<?= htmlspecialchars(en_label($cn)) ?>"><i class="fas fa-chevron-down"></i></span>
@@ -4393,7 +4450,9 @@ if ($SHOW_QR_CODE) {
 <div>
 <h3>বিভাগসমূহ</h3>
 <ul class="ft-links">
-<?php foreach (array_slice($categories, 0, 6) as $fc): ?>
+<?php /* ★ v7.34: sidebar সুইচ OFF → ফুটারের ক্যাটাগরি লিস্টেও আর্কাইভ বাদ (ফুটার সাইডবার সুইচ মেনে চলে) */
+$__ftCats = $ARCHIVE_SIDEBAR ? $__sbCats : array_values(array_filter($__sbCats, function ($ffc) { return cat_norm_key($ffc['name']) !== cat_norm_key('আর্কাইভ'); }));
+foreach (array_slice($__ftCats, 0, 6) as $fc): ?>
 <li><a href="?cat=<?= urlencode($fc['name']) ?>"><?= htmlspecialchars(en_label($fc['name'])) ?></a></li>
 <?php endforeach; ?>
 </ul>

@@ -2203,7 +2203,87 @@ if ($section === "videos" && $_SERVER["REQUEST_METHOD"] === "POST") {
 }
 
  $homeSuccess = ""; $homeError = ""; $homeSettings = loadSettings($pdo, ['home_cat_panels']); $homeCatPanels = json_decode($homeSettings['home_cat_panels'] ?? '[]', true); if (!is_array($homeCatPanels)) $homeCatPanels = [];
-if ($section === "home_panels" && $_SERVER["REQUEST_METHOD"] === "POST") { if (!verifyCSRF()) { $homeError = "Token mismatch."; } else { $selected = $_POST['home_cats'] ?? []; if (!is_array($selected)) $selected = []; saveSettings($pdo, ['home_cat_panels' => json_encode($selected)]); $homeCatPanels = $selected; $homeSuccess = "Home panels updated successfully."; } }
+// ====== ★ v7.34 আর্কাইভ লোকেশন সুইচ — Home Page Panels-এর ভেতরে ৩টা SEPARATE সুইচ ======
+//   archive_nav_bar (নেভিগেশন বার) / archive_home_page (হোম পেজ প্যানেল) /
+//   archive_sidebar (বাম সাইডবার + ফুটার) — নিচের home_panels ফর্মের সাথেই সেভ হয়।
+//   index.php-র archive_location_flags() এই key-গুলো পড়ে frontend ঠিক করে।
+ $archiveLocVals = loadSettings($pdo, ['archive_nav_bar', 'archive_home_page', 'archive_sidebar']);
+// ★ v7.36: ভিডিও সংবাদেরও ৩টা লোকেশন সুইচ — ক্যাটাগরি/আর্কাইভের মতোই।
+//   হোম পেজ ফ্ল্যাগ পুরনো home_cat_panels-এর 'videos_section'-এ মিরর হয় (index.php সেটাই পড়ে)।
+ $videosLocVals = loadSettings($pdo, ['videos_nav_bar', 'videos_home_page', 'videos_sidebar']);
+ $videosHomeDefault = in_array('videos_section', $homeCatPanels) ? '1' : '0';
+ $videosFlags = [
+     'nav_bar'   => ($videosLocVals['videos_nav_bar']   ?? '') !== '' ? (($videosLocVals['videos_nav_bar']   ?? '') === '1' ? '1' : '0') : '1',
+     'home_page' => ($videosLocVals['videos_home_page'] ?? '') !== '' ? (($videosLocVals['videos_home_page'] ?? '') === '1' ? '1' : '0') : $videosHomeDefault,
+     'sidebar'   => ($videosLocVals['videos_sidebar']   ?? '') !== '' ? (($videosLocVals['videos_sidebar']   ?? '') === '1' ? '1' : '0') : '1',
+ ];
+// ====== ★ v7.36 ক্যাটাগরি লোকেশন সুইচ — প্রতিটি ক্যাটাগরির জন্য আর্কাইভের মতোই ৩টা SEPARATE সুইচ ======
+//   site_settings key: cat_locations = JSON {"<cat_id>":{"nav_bar":"1|0","home_page":"1|0","sidebar":"1|0"}}
+//   • nav_bar   → উপরের নেভিগেশন মেনু
+//   • home_page → হোম পেজ প্যানেল (একই সময়ে পুরনো home_cat_panels লিস্টেও মিরর হয়, তাই index.php-র
+//                  হোম প্যানেল আগের মতোই কাজ করে)
+//   • sidebar   → বাম সাইডবার + ফুটার লিস্ট
+//   ডিফল্ট (এখনো সেভ না হলে): nav_bar = ON, sidebar = ON, home_page = আগের home_cat_panels অনুযায়ী।
+//   index.php-র নেভিগেশন/সাইডবার cat_location_flags() দিয়ে এই key পড়ে সিদ্ধান্ত নিতে পারবে।
+ $catLocSetting = loadSettings($pdo, ['cat_locations']);
+ $catLocations = json_decode($catLocSetting['cat_locations'] ?? '{}', true); if (!is_array($catLocations)) $catLocations = [];
+if (!function_exists('catLocationFlags')) {
+    /** একটি ক্যাটাগরির ৩টা ফ্ল্যাগ — সেভ করা মান না থাকলে ডিফল্ট। */
+    function catLocationFlags($catLocations, $catId, $homeCatPanels) {
+        $cid = (string)$catId;
+        $row = $catLocations[$cid] ?? null; if (!is_array($row)) $row = [];
+        return [
+            'nav_bar'   => isset($row['nav_bar'])   ? $row['nav_bar']   : '1',
+            'sidebar'   => isset($row['sidebar'])   ? $row['sidebar']   : '1',
+            'home_page' => isset($row['home_page']) ? $row['home_page'] : (in_array($cid, array_map('strval', $homeCatPanels)) ? '1' : '0'),
+        ];
+    }
+}
+// ★ v7.36: আর্কাইভের সুইচ Categories সেকশনে আর নেই — শুধু Home Page Panels-এ (বাকি ক্যাটাগরির সাথে একই লিস্টে)।
+if ($section === "home_panels" && $_SERVER["REQUEST_METHOD"] === "POST") {
+    if (!verifyCSRF()) { $homeError = "Token mismatch."; }
+    else {
+        $selected = $_POST['home_cats'] ?? []; if (!is_array($selected)) $selected = [];
+        // ★ v7.36: প্রতিটি ক্যাটাগরির ৩টা লোকেশন সুইচ — আনচেক থাকলে POST-এ আসেই না, isset দিয়ে OFF ধরা পড়ে
+        $postedLoc = $_POST['cat_loc'] ?? []; if (!is_array($postedLoc)) $postedLoc = [];
+        $newCatLoc = [];
+        foreach ($catList as $cat) {
+            if (mb_strtolower(trim((string)$cat['name'])) === 'আর্কাইভ') continue; // আর্কাইভের নিজস্ব ৩টা সুইচ নিচে
+            $cid = (string)$cat['id'];
+            $row = $postedLoc[$cid] ?? []; if (!is_array($row)) $row = [];
+            $newCatLoc[$cid] = [
+                'nav_bar'   => isset($row['nav_bar'])   ? '1' : '0',
+                'home_page' => isset($row['home_page']) ? '1' : '0',
+                'sidebar'   => isset($row['sidebar'])   ? '1' : '0',
+            ];
+            // হোম পেজ সুইচ ON → পুরনো home_cat_panels লিস্টে রাখা (index.php-র হোম প্যানেল এটাই পড়ে)
+            if ($newCatLoc[$cid]['home_page'] === '1' && !in_array($cid, array_map('strval', $selected))) $selected[] = $cid;
+        }
+        // ★ v7.36: ভিডিও সংবাদের হোম পেজ সুইচ → পুরনো home_cat_panels-এর 'videos_section' মিরর
+        if (isset($_POST['videos_home_page'])) { if (!in_array('videos_section', $selected)) $selected[] = 'videos_section'; }
+        else { $selected = array_values(array_diff($selected, ['videos_section'])); }
+        $selected = array_values($selected);
+        saveSettings($pdo, ['home_cat_panels' => json_encode($selected), 'cat_locations' => json_encode($newCatLoc)]);
+        // ★ v7.36: ভিডিও সংবাদের ৩টা লোকেশন সুইচ সেভ
+        $videosLocVals = [
+            'videos_nav_bar'   => isset($_POST['videos_nav_bar'])   ? '1' : '0',
+            'videos_home_page' => isset($_POST['videos_home_page']) ? '1' : '0',
+            'videos_sidebar'   => isset($_POST['videos_sidebar'])   ? '1' : '0',
+        ];
+        saveSettings($pdo, $videosLocVals);
+        // ফর্ম যেই key পড়ে (nav_bar/home_page/sidebar) সেই নামেই ফ্ল্যাগ ফেরত দিতে হবে
+        $videosFlags = ['nav_bar' => $videosLocVals['videos_nav_bar'], 'home_page' => $videosLocVals['videos_home_page'], 'sidebar' => $videosLocVals['videos_sidebar']];
+        $homeCatPanels = $selected; $catLocations = $newCatLoc;
+        // ★ v7.34: আর্কাইভ লোকেশন সুইচ — আনচেক থাকলে POST-এ আসেই না, isset দিয়েই OFF ধরা পড়ে
+        $archiveLocVals = [
+            'archive_nav_bar'   => isset($_POST['archive_nav_bar']) ? '1' : '0',
+            'archive_home_page' => isset($_POST['archive_home_page']) ? '1' : '0',
+            'archive_sidebar'   => isset($_POST['archive_sidebar']) ? '1' : '0',
+        ];
+        saveSettings($pdo, $archiveLocVals);
+        $homeSuccess = "Home panels updated successfully.";
+    }
+}
 
 // ====== Breaking News Speed Controller ======
 $brkSpeedSuccess = ""; $brkSpeedError = "";
@@ -2517,6 +2597,8 @@ a.stat-card:hover .stat-label{color:var(--blue)}
 .home-cat-grid{display:grid;grid-template-columns:1fr 1fr;gap:15px}
 .home-cat-item{display:flex;align-items:center;gap:12px;padding:15px;border:1px solid var(--border);border-radius:8px;background:var(--bg);transition:all .2s}
 .home-cat-item:hover{border-color:var(--accent)}
+.cat-loc-box{grid-column:1/-1;padding:12px 15px;border:1px solid var(--border);border-radius:8px;background:var(--card)}
+.cat-loc-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:15px}
 .perm-chip{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;background:var(--card);border:1.5px solid var(--border);border-radius:6px;font-size:11.5px;font-weight:600;cursor:pointer;transition:all .2s}
 .perm-chip:hover{border-color:var(--purple)}
 .perm-chip input{width:16px;height:16px;accent-color:var(--accent)}
@@ -2529,6 +2611,7 @@ a.stat-card:hover .stat-label{color:var(--blue)}
     .stats-grid{grid-template-columns:repeat(2,1fr)}
     .cat-panel-row{grid-template-columns:1fr}
     .home-cat-grid{grid-template-columns:1fr}
+    .cat-loc-grid{grid-template-columns:1fr}
 }
 /* ★ NSE India — Live Market CSS → nse_market.php (nse_market_page() নিজেই <style> ট্যাগসহ আনে) */
 .tags-wrapper { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px; border: 2px solid var(--border); border-radius: 8px; background: var(--bg); min-height: 48px; align-items: center; transition: all 0.25s; cursor: text; }
@@ -4042,6 +4125,7 @@ function toggleDateEdit(id){
 <div class="admin-topbar"><h1><i class="fas fa-folder-tree" style="color:var(--blue)"></i> Categories & Subcategories</h1></div>
 <?php if ($catError): ?><div class="alert alert-error"><i class="fas fa-exclamation-triangle"></i> <?= htmlspecialchars($catError) ?></div><?php endif; ?>
 <?php if ($catSuccess): ?><div class="alert alert-success"><i class="fas fa-check-circle"></i> <?= htmlspecialchars($catSuccess) ?></div><?php endif; ?>
+
 <div class="cat-panel-row">
 <div class="panel"><div class="panel-header"><div class="panel-title"><i class="fas fa-<?= $catEditData ? 'pen' : 'plus-circle' ?>"></i> <?= $catEditData ? 'Edit Category' : 'Add Category' ?></div><?php if ($catEditData): ?><a href="?page=admin_dashboard&section=categories" class="btn btn-sm btn-outline"><i class="fas fa-times"></i> Cancel</a><?php endif; ?></div><div class="panel-body"><form method="POST"><input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>"><input type="hidden" name="cat_action" value="<?= $catEditData ? 'edit_cat' : 'add' ?>"><?php if ($catEditData): ?><input type="hidden" name="cat_id" value="<?= $catEditData['id'] ?>"><?php endif; ?><div style="display:flex;gap:10px;flex-wrap:wrap"><input type="text" name="cat_name" class="form-input" placeholder="Category name" style="flex:1;min-width:150px" value="<?= htmlspecialchars($catEditData['name'] ?? '') ?>" required><?php if ($catEditData): ?><input type="text" name="cat_slug" class="form-input" placeholder="Slug" style="flex:1;min-width:150px" value="<?= htmlspecialchars($catEditData['slug'] ?? '') ?>"><?php endif; ?><button type="submit" class="btn btn-primary"><i class="fas fa-<?= $catEditData ? 'save' : 'plus' ?>"></i> <?= $catEditData ? 'Update' : 'Add' ?></button></div></form></div></div>
 <div class="panel"><div class="panel-header"><div class="panel-title"><i class="fas fa-<?= $subEditData ? 'pen' : 'plus-circle' ?>"></i> <?= $subEditData ? 'Edit Subcategory' : 'Add Subcategory' ?></div><?php if ($subEditData): ?><a href="?page=admin_dashboard&section=categories" class="btn btn-sm btn-outline"><i class="fas fa-times"></i> Cancel</a><?php endif; ?></div><div class="panel-body"><form method="POST"><input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>"><input type="hidden" name="cat_action" value="<?= $subEditData ? 'edit_sub' : 'add_sub' ?>"><?php if ($subEditData): ?><input type="hidden" name="sub_id" value="<?= $subEditData['id'] ?>"><?php endif; ?><div style="display:flex;gap:10px;flex-wrap:wrap"><select name="sub_category_id" class="form-select" style="width:180px" required><option value="">Category</option><?php foreach ($categories as $c): ?><option value="<?= $c["id"] ?>" <?= ($subEditData && $subEditData['category_id'] == $c['id']) ? 'selected' : '' ?>><?= htmlspecialchars($c["name"]) ?></option><?php endforeach; ?></select><input type="text" name="sub_name" class="form-input" placeholder="Subcategory name" style="flex:1;min-width:120px" value="<?= htmlspecialchars($subEditData['name'] ?? '') ?>" required><?php if ($subEditData): ?><input type="text" name="sub_slug" class="form-input" placeholder="Slug" style="flex:1;min-width:120px" value="<?= htmlspecialchars($subEditData['slug'] ?? '') ?>"><?php endif; ?><button type="submit" class="btn btn-purple"><i class="fas fa-<?= $subEditData ? 'save' : 'plus' ?>"></i> <?= $subEditData ? 'Update' : 'Add' ?></button></div></form></div></div>
@@ -4056,8 +4140,21 @@ function toggleDateEdit(id){
 <div class="admin-topbar"><h1><i class="fas fa-table-cells" style="color:var(--green)"></i> Home Page Panels</h1></div>
 <?php if ($homeError): ?><div class="alert alert-error"><i class="fas fa-exclamation-triangle"></i> <?= htmlspecialchars($homeError) ?></div><?php endif; ?>
 <?php if ($homeSuccess): ?><div class="alert alert-success"><i class="fas fa-check-circle"></i> <?= htmlspecialchars($homeSuccess) ?></div><?php endif; ?>
-<div class="panel"><div class="panel-header"><div class="panel-title"><i class="fas fa-list"></i> Select Categories for Homepage Panels</div></div><form method="POST"><input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>"><div class="panel-body"><p style="margin-bottom:15px;color:var(--muted);font-size:13px;">Toggle the switches to select which categories will be displayed as panels on the frontend homepage layout.</p><div class="home-cat-grid"><?php foreach ($catList as $cat): ?><div class="home-cat-item"><label class="switch"><input type="checkbox" name="home_cats[]" value="<?= $cat['id'] ?>" <?= in_array($cat['id'], $homeCatPanels) ? 'checked' : '' ?>><span class="switch-slider"></span></label><div><div style="font-weight:600;font-size:14px"><?= htmlspecialchars($cat['name']) ?></div><div style="font-size:10px;color:var(--muted)">Slug: <?= htmlspecialchars($cat['slug']) ?></div></div></div><?php endforeach; ?>
-<div class="home-cat-item"><label class="switch"><input type="checkbox" name="home_cats[]" value="videos_section" <?= in_array("videos_section", $homeCatPanels) ? 'checked' : '' ?>><span class="switch-slider"></span></label><div><div style="font-weight:600;font-size:14px">ভিডিও সংবাদ</div><div style="font-size:10px;color:var(--muted)">Type: video_section</div></div></div>
+<div class="panel"><div class="panel-header"><div class="panel-title"><i class="fas fa-list"></i> Select Categories for Homepage Panels</div></div><form method="POST"><input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION["csrf_token"] ?? "") ?>"><div class="panel-body"><p style="margin-bottom:15px;color:var(--muted);font-size:13px;">প্রতিটি ক্যাটাগরির জন্য ৩টা করে সুইচ — নেভিগেশন বার (উপরের মেনু), হোম পেজ (হোম প্যানেল) ও বাম সাইডবার (ফুটার লিস্টও)।</p><div class="home-cat-grid">
+<!-- ★ v7.36: প্রতিটি ক্যাটাগরিতে আর্কাইভের মতোই ৩টা SEPARATE লোকেশন সুইচ (cat_loc[<id>][nav_bar|home_page|sidebar]) -->
+<?php foreach ($catList as $cat): $isArch = (mb_strtolower(trim((string)$cat['name'])) === 'আর্কাইভ'); /* আর্কাইভও বাকি ক্যাটাগরির মতোই একই বক্সে — শুধু তার নিজস্ব archive_* key-তে সেভ হয় (index.php সেগুলোই পড়ে) */ if ($isArch) { $cl = ['nav_bar' => (($archiveLocVals['archive_nav_bar'] ?? '') !== '0') ? '1' : '0', 'home_page' => (($archiveLocVals['archive_home_page'] ?? '') === '1') ? '1' : '0', 'sidebar' => (($archiveLocVals['archive_sidebar'] ?? '') !== '0') ? '1' : '0']; } else { $cl = catLocationFlags($catLocations, $cat['id'], $homeCatPanels); } $in = function ($loc) use ($isArch, $cat) { return $isArch ? 'archive_' . $loc : 'cat_loc[' . $cat['id'] . '][' . $loc . ']'; }; ?>
+<div class="cat-loc-box"><div style="font-weight:700;font-size:14px;margin-bottom:10px"><i class="fas fa-<?= $isArch ? 'clock-rotate-left' : 'folder-open' ?>" style="color:<?= $isArch ? 'var(--gold)' : 'var(--green)' ?>"></i> <?= htmlspecialchars($cat['name']) ?> <span style="font-size:10px;color:var(--muted);font-weight:500;margin-left:6px">Slug: <?= htmlspecialchars($cat['slug']) ?></span></div><div class="cat-loc-grid">
+<div class="home-cat-item"><label class="switch"><input type="checkbox" name="<?= $in('nav_bar') ?>" value="1" <?= $cl['nav_bar'] === '1' ? 'checked' : '' ?>><span class="switch-slider"></span></label><div><div style="font-weight:600;font-size:14px">নেভিগেশন বার</div><div style="font-size:10px;color:var(--muted)">Location: nav_bar (উপরের মেনু)</div></div></div>
+<div class="home-cat-item"><label class="switch"><input type="checkbox" name="<?= $in('home_page') ?>" value="1" <?= $cl['home_page'] === '1' ? 'checked' : '' ?>><span class="switch-slider"></span></label><div><div style="font-weight:600;font-size:14px">হোম পেজ</div><div style="font-size:10px;color:var(--muted)">Location: home_page (হোম প্যানেল)</div></div></div>
+<div class="home-cat-item"><label class="switch"><input type="checkbox" name="<?= $in('sidebar') ?>" value="1" <?= $cl['sidebar'] === '1' ? 'checked' : '' ?>><span class="switch-slider"></span></label><div><div style="font-weight:600;font-size:14px">বাম সাইডবার</div><div style="font-size:10px;color:var(--muted)">Location: sidebar (ফুটার লিস্টও)</div></div></div>
+</div></div>
+<?php endforeach; ?>
+<!-- ★ v7.36: ভিডিও সংবাদ — ৩টা লোকেশন সুইচ (videos_nav_bar / videos_home_page / videos_sidebar) -->
+<div class="cat-loc-box"><div style="font-weight:700;font-size:14px;margin-bottom:10px"><i class="fas fa-video" style="color:var(--red)"></i> ভিডিও সংবাদ <span style="font-size:10px;color:var(--muted);font-weight:500;margin-left:6px">Type: video_section</span></div><div class="cat-loc-grid">
+<div class="home-cat-item"><label class="switch"><input type="checkbox" name="videos_nav_bar" value="1" <?= $videosFlags['nav_bar'] === '1' ? 'checked' : '' ?>><span class="switch-slider"></span></label><div><div style="font-weight:600;font-size:14px">নেভিগেশন বার</div><div style="font-size:10px;color:var(--muted)">Location: nav_bar (উপরের মেনু)</div></div></div>
+<div class="home-cat-item"><label class="switch"><input type="checkbox" name="videos_home_page" value="1" <?= $videosFlags['home_page'] === '1' ? 'checked' : '' ?>><span class="switch-slider"></span></label><div><div style="font-weight:600;font-size:14px">হোম পেজ</div><div style="font-size:10px;color:var(--muted)">Location: home_page (হোম প্যানেল)</div></div></div>
+<div class="home-cat-item"><label class="switch"><input type="checkbox" name="videos_sidebar" value="1" <?= $videosFlags['sidebar'] === '1' ? 'checked' : '' ?>><span class="switch-slider"></span></label><div><div style="font-weight:600;font-size:14px">বাম সাইডবার</div><div style="font-size:10px;color:var(--muted)">Location: sidebar (ফুটার লিস্টও)</div></div></div>
+</div></div>
 <div class="home-cat-item"><label class="switch"><input type="checkbox" name="home_cats[]" value="latest_news_section" <?= in_array("latest_news_section", $homeCatPanels) ? 'checked' : '' ?>><span class="switch-slider"></span></label><div><div style="font-weight:600;font-size:14px">সর্বশেষ সংবাদ</div><div style="font-size:10px;color:var(--muted)">Type: latest_news_section</div></div></div>
 <?php if(empty($catList)): ?><div class="empty-state"><i class="fas fa-folder-open"></i><p>No categories found. Please add categories first.</p></div><?php endif; ?></div></div><div class="form-actions-bar"><div></div><button type="submit" class="btn btn-primary"><i class="fas fa-save"></i> Save Panels</button></div></form></div>
 

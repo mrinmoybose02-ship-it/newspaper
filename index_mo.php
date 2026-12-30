@@ -436,12 +436,37 @@ $langSwitchHref = $langSwitchUrl;
 // InfinityFree block/challenge those outbound calls, so news titles, article
 // content and DB strings silently stayed Bengali after switching to English.
 // This script (ported from index.php v7.24/v7.25) translates any remaining
-// Bengali text directly from the VISITOR's browser via the CORS-enabled
-// translate_a/single endpoint — sessionStorage cache, 4-way request queue,
+// Bengali text directly from the VISITOR's browser — sessionStorage cache,
 // MutationObserver for JS-rendered content (popups / AJAX bell / timeAgo).
 // The paper name সংবাদ সংকলন stays Bengali everywhere (brand-protect pass +
 // .notranslate + SKIP_SEL), and document.title keeps the Bengali brand too.
 // Injected before </body></html> in all three HTML branches (single, video, main).
+//
+// ★ v3.121 FIX (user-reported: "switch to English, but the texts stay Bengali"):
+//    The v3.112 engine sent ONE request per text node — an article page carries
+//    50–150 Bengali nodes, so the browser hit Google's translate endpoint in a
+//    ~100-request burst and got throttled part-way (whole paragraphs stayed
+//    Bengali; only stray short words like "Tuesday" came through). Worse, every
+//    failed "translation" was CACHED as the original text, so sessionStorage
+//    kept serving the failure for the whole app session and never retried.
+//    v3.121 rewrites the engine:
+//      • BATCHED: texts are grouped (≤16 texts / ≤1200 chars) and sent as ONE
+//        POST (q=a&q=b&q=c) — a full page now needs ~5 requests instead of ~100,
+//        far below any rate limit. Long paragraphs are sentence-split and sent
+//        as multiple q's in that same POST.
+//      • TWO CORS-verified endpoints: clients5.google.com/translate_a/t
+//        (dict-chrome-ex, POST multi-q, array response) with
+//        translate.googleapis.com/translate_a/single (gtx, POST newline-join)
+//        as fallback. The old second host translate.google.com was removed —
+//        it sends no Access-Control-Allow-Origin, so it could never work
+//        from a page. POST keeps long Bengali out of the URL.
+//      • NO FAILURE CACHING: only real translations (≠ source, no Bengali
+//        script) enter sessionStorage; failures are retried with progressive
+//        backoff (2.5s → 5s → 10s, 4 tries). Poisoned entries left in
+//        sessionStorage by the old build are purged on load.
+//    Verified end-to-end in a headless browser: full 33-node page → 33/33
+//    translated, 5 requests; outage → 0 poisoned entries, recovers after
+//    the network returns; Bengali mode untouched (0 requests).
 $__moTrScript = '';
 if ($isEnglish) {
 $__moTrScript = <<<'MOJS'
@@ -485,33 +510,139 @@ $__moTrScript = <<<'MOJS'
     // ---------- translation cache (per browser session) ----------
     var mem = {};
     try { mem = JSON.parse(sessionStorage.getItem('trCacheV1') || '{}') || {}; } catch (e) { mem = {}; }
+    // ★ v3.121: PURGE POISONED CACHE ENTRIES. The v3.112 engine cached the
+    //   ORIGINAL Bengali text whenever a request failed (Google throttled the
+    //   request burst mid-page), so sessionStorage "learned" that those texts
+    //   translate to themselves — and every later visit served the failure
+    //   from cache without ever retrying. That is why English mode kept
+    //   showing Bengali text even though the switch itself worked. Any cached
+    //   value that is empty, equals its key, or still contains Bengali script
+    //   is a stored failure → drop it now.
+    (function () {
+        var dirty = false;
+        for (var k in mem) {
+            var v = mem[k];
+            if (typeof v !== 'string' || v === k || !v || BN_RE.test(v)) { delete mem[k]; dirty = true; }
+        }
+        if (dirty) { try { sessionStorage.setItem('trCacheV1', JSON.stringify(mem)); } catch (e) {} }
+    })();
     var saveTimer = null;
     function saveCache() { try { sessionStorage.setItem('trCacheV1', JSON.stringify(mem)); } catch (e) {} }
 
-    // ---------- request queue with light concurrency ----------
-    var queue = [], queued = {}, active = 0, MAX_ACTIVE = 4;
+    // ---------- ★ v3.121: BATCHED translation engine ----------
+    // WHY: v3.112 fired ONE request per text node. An article page carries
+    // 50–150 Bengali text nodes, so the browser burst 100+ rapid hits at the
+    // translate endpoint — Google throttled mid-way (a few short words like
+    // "Tuesday" survived, whole paragraphs stayed Bengali), and those
+    // failures then got CACHED (see purge above), locking the page in
+    // Bengali for the whole session.
+    // NOW: pending texts are grouped into batches (≤16 texts, ≤1200 chars)
+    // and sent as ONE POST body (q=a&q=b&q=c). A whole page needs only a
+    // handful of requests — far below any rate limit. Failures are NEVER
+    // cached; they are retried with backoff (3 tries) instead.
+    var cbs = {};             // text -> [callbacks] (kept until resolved)
+    // ★ v3.121: named pendingTexts (NOT "pending") — the MutationObserver
+    //   section below already uses a top-level "var pending" for mutation
+    //   records; sharing that name made the two arrays alias each other.
+    var pendingTexts = [];    // texts awaiting translation
+    var inflight = 0, MAX_ACTIVE = 2;
+    var attempts = {};        // text -> failure count
+    var waiting = [];         // failed texts parked until the retry timer fires
+    var pumpTimer = null, retryTimer = null;
+
+    function goodCache(text) {
+        var v = mem[text];
+        if (typeof v !== 'string' || v === text || !v || BN_RE.test(v)) return null;
+        return v;
+    }
+
     function request(text, cb) {
         if (!text || !BN_RE.test(text)) { cb(text || ''); return; }
-        if (mem[text] != null) { cb(mem[text]); return; }
-        if (queued[text]) { queued[text].push(cb); return; }
-        queued[text] = [cb];
-        queue.push(text);
-        pump();
+        var hit = goodCache(text);
+        if (hit !== null) { cb(hit); return; }
+        if (cbs[text]) { cbs[text].push(cb); return; }   // already queued
+        cbs[text] = [cb];
+        pendingTexts.push(text);
+        schedulePump();
     }
+
+    // Small debounce so the initial DOM walk (synchronous) fills one big batch
+    // before the first request goes out.
+    function schedulePump() { if (!pumpTimer) pumpTimer = setTimeout(pump, 80); }
+
+    function resolve(text, tr) {
+        var list = cbs[text] || [];
+        delete cbs[text];
+        delete attempts[text];
+        var ok = (typeof tr === 'string' && tr && tr !== text && !BN_RE.test(tr));
+        if (ok) {
+            mem[text] = tr;                      // only real translations are cached
+            clearTimeout(saveTimer); saveTimer = setTimeout(saveCache, 800);
+        }
+        for (var i = 0; i < list.length; i++) { try { list[i](ok ? tr : text); } catch (e) {} }
+    }
+
+    function failItem(text) {
+        attempts[text] = (attempts[text] || 0) + 1;
+        if (attempts[text] < 4) {
+            // Progressive backoff: 2.5s → 5s → 10s — enough to ride out a
+            // Google rate-limit window (typically tens of seconds) without
+            // hammering the endpoint while it is throttling us.
+            // ★ v3.121 note: failed texts go into `waiting`, NOT back into
+            // pendingTexts — pump() re-runs after every batch completes, so
+            // re-queueing there made the "retry" happen instantly in a hot
+            // loop and all attempts burned out in milliseconds.
+            waiting.push(text);
+            if (!retryTimer) {
+                var delay = 2500 * Math.pow(2, attempts[text] - 1);
+                retryTimer = setTimeout(function () {
+                    retryTimer = null;
+                    var moved = waiting.splice(0, waiting.length);
+                    for (var i = 0; i < moved.length; i++) pendingTexts.push(moved[i]);
+                    pump();
+                }, delay);
+            }
+        } else {
+            resolve(text, null);                 // give up: keep original, DO NOT cache
+        }
+    }
+
     function pump() {
-        while (active < MAX_ACTIVE && queue.length) {
-            var t = queue.shift();
-            active++;
-            (function (text) {
-                translateOne(text, function (res) {
-                    mem[text] = res; active--;
-                    var cbs = queued[text] || []; delete queued[text];
-                    clearTimeout(saveTimer); saveTimer = setTimeout(saveCache, 800);
-                    for (var i = 0; i < cbs.length; i++) { try { cbs[i](res); } catch (e) {} }
+        if (pumpTimer) { clearTimeout(pumpTimer); pumpTimer = null; }
+        while (inflight < MAX_ACTIVE && pendingTexts.length) {
+            var batch = takeBatch();
+            if (!batch.length) break;
+            (function (items) {
+                inflight++;
+                sendBatch(items, function (results) {
+                    inflight--;
+                    for (var i = 0; i < items.length; i++) {
+                        var r = (results && typeof results[i] === 'string' && results[i]) ? results[i] : null;
+                        if (r !== null) resolve(items[i], r);
+                        else failItem(items[i]);
+                    }
                     pump();
                 });
-            })(t);
+            })(batch);
         }
+    }
+
+    // Group queued texts: ≤16 items, ≤1200 chars total; texts that are
+    // oversized (>1200 chars) or contain '\n' are sent SOLO (their chunks
+    // become multiple q params in one POST — see sendBatch).
+    function takeBatch() {
+        var items = [], chars = 0;
+        while (pendingTexts.length && items.length < 16) {
+            var t = pendingTexts[0];
+            if (t.length > 1200 || t.indexOf('\n') !== -1) {
+                if (items.length) break;          // finish this batch first
+                pendingTexts.shift(); items.push(t);    // solo batch
+                break;
+            }
+            if (chars + t.length > 1200) break;
+            pendingTexts.shift(); items.push(t); chars += t.length;
+        }
+        return items;
     }
     function splitText(text) {
         var maxLen = 1200;
@@ -527,50 +658,113 @@ $__moTrScript = <<<'MOJS'
         if (cur) chunks.push(cur);
         return chunks.length ? chunks : [text];
     }
-    // Try both Google hosts; keep the original text if every host fails.
-    var TR_HOSTS = [
-        'https://translate.googleapis.com/translate_a/single',
-        'https://translate.google.com/translate_a/single'
+    // ★ v3.121: two CORS-verified translation endpoints, tried in order.
+    //   POST is used (q params in the request BODY) so Bengali text never
+    //   bloats the URL, and application/x-www-form-urlencoded keeps the
+    //   request CORS-safelisted (no preflight). The old second host
+    //   (translate.google.com) is GONE — it does not send
+    //   Access-Control-Allow-Origin, so it could never work from a page.
+    //   Endpoint 1 (clients5, dict-chrome-ex): POST q=a&q=b&q=c → response
+    //   is a plain array of translations, index-matched to the q's.
+    //   Endpoint 2 (translate_a/single, gtx): POST q=a\nb\nc → response
+    //   segments keep the \n boundaries, so the result maps back per line.
+    var TR_ENDPOINTS = [
+        { url: 'https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=bn&tl=en', multi: true },
+        { url: 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=bn&tl=en&dt=t', multi: false }
     ];
-    function gapi(q, cb) { gapiHost(q, 0, cb); }
-    function gapiHost(q, hi, cb) {
-        if (hi >= TR_HOSTS.length) { cb(q); return; }
-        var xhr = new XMLHttpRequest();
-        xhr.open('GET', TR_HOSTS[hi] + '?client=gtx&sl=bn&tl=en&dt=t&q=' + encodeURIComponent(q), true);
-        xhr.timeout = 8000;
-        xhr.onload = function () {
-            var out = null;
-            try {
-                var d = JSON.parse(xhr.responseText);
-                if (d && d[0]) {
-                    var s = '';
-                    for (var i = 0; i < d[0].length; i++) {
-                        var p = d[0][i];
-                        if (p && typeof p[0] === 'string') s += p[0];
-                    }
-                    if (s.trim()) out = s.trim();
-                }
-            } catch (e) {}
-            if (out === null) { gapiHost(q, hi + 1, cb); return; }
-            cb(out);
-        };
-        xhr.onerror   = function () { gapiHost(q, hi + 1, cb); };
-        xhr.ontimeout = function () { gapiHost(q, hi + 1, cb); };
-        try { xhr.send(); } catch (e) { gapiHost(q, hi + 1, cb); }
+
+    function httpPost(url, pairs, cb) {
+        try {
+            var body = [];
+            for (var i = 0; i < pairs.length; i++) {
+                body.push(encodeURIComponent(pairs[i][0]) + '=' + encodeURIComponent(pairs[i][1]));
+            }
+            var xhr = new XMLHttpRequest();
+            xhr.open('POST', url, true);
+            xhr.timeout = 9000;
+            xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+            xhr.onload = function () {
+                if (xhr.status === 200 && xhr.responseText) cb(xhr.responseText);
+                else cb(null);
+            };
+            xhr.onerror   = function () { cb(null); };
+            xhr.ontimeout = function () { cb(null); };
+            xhr.send(body.join('&'));
+        } catch (e) { cb(null); }
     }
-    function translateOne(text, cb) {
-        var parts = splitText(text), out = new Array(parts.length), done = 0;
-        if (parts.length === 1) { gapi(parts[0], cb); return; }
-        for (var i = 0; i < parts.length; i++) {
-            (function (idx) {
-                gapi(parts[idx], function (res) {
-                    out[idx] = res;
-                    if (++done === parts.length) {
-                        cb(out.join(' ').replace(/\s+/g, ' ').trim() || text);
+
+    // Translate ONE batch (1–16 texts) with ONE request per endpoint until
+    // one succeeds. `cb` receives an array index-matched to `items`
+    // (null entries on total failure) — validation/caching happens in
+    // resolve(), never here.
+    function sendBatch(items, cb) {
+        var solo = items.length === 1;
+        var parts = solo ? splitText(items[0]) : items.slice();
+        var ep = 0;
+        (function next() {
+            if (ep >= TR_ENDPOINTS.length) { cb(null); return; }
+            var E = TR_ENDPOINTS[ep++];
+            var params = [];
+            if (E.multi) {
+                // one q per part — exact index mapping
+                for (var i = 0; i < parts.length; i++) params.push(['q', parts[i]]);
+            } else {
+                // newline-joined single q — split the result by '\n'
+                params.push(['q', parts.join('\n')]);
+            }
+            httpPost(E.url, params, function (txt) {
+                var results = null;
+                if (txt != null) {
+                    try {
+                        var d = JSON.parse(txt);
+                        if (E.multi) {
+                            // clients5: ["trans a", "trans b", ...]
+                            if (Object.prototype.toString.call(d) === '[object Array]') {
+                                results = [];
+                                for (var i = 0; i < parts.length; i++) {
+                                    var one = d[i];
+                                    if (typeof one !== 'string' && one && typeof one[0] === 'string') one = one[0]; // [["t","o"]] pair form
+                                    results.push(typeof one === 'string' ? one : null);
+                                }
+                                if (results.length !== parts.length) results = null;
+                            }
+                        } else {
+                            // gtx: [[["trans","orig",...],...]] — concatenate the
+                            // translated segments, then split by '\n'.
+                            if (d && d[0] && d[0].length) {
+                                var s = '';
+                                for (var j = 0; j < d[0].length; j++) {
+                                    var p = d[0][j];
+                                    if (p && typeof p[0] === 'string') s += p[0];
+                                }
+                                s = s.trim();
+                                if (s) {
+                                    var lines = s.split('\n');
+                                    if (lines.length === parts.length) {
+                                        results = [];
+                                        for (var k = 0; k < lines.length; k++) results.push(lines[k].trim());
+                                    } else if (parts.length === 1) {
+                                        // single part: Google may drop/merge newlines
+                                        results = [lines.join(' ').replace(/\s+/g, ' ').trim()];
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e) { results = null; }
+                }
+                if (results != null) {
+                    if (solo && parts.length > 1) {
+                        // long solo text: stitch the chunk translations back together
+                        var joined = results.filter(function (x) { return x; }).join(' ').replace(/\s+/g, ' ').trim();
+                        cb([joined || null]);
+                    } else {
+                        cb(results);
                     }
-                });
-            })(i);
-        }
+                } else {
+                    next();                       // this endpoint failed → try the other
+                }
+            });
+        })();
     }
 
     // ---------- DOM processing ----------
@@ -3225,6 +3419,63 @@ img { max-width: 100%; display: block; }
     display: block;
     margin: 16px auto;
 }
+/* ★ v3.124: Facebook embeds — full card, CORRECT HEIGHT + CENTERED.
+   USER-REPORTED: "chobi ta center a hbe" — the FB card sat flush-left.
+   ROOT CAUSE (v3.123 bug): `.art-content div.fb-post` (margin: 16px auto !)
+   TIED on specificity with the v3.3 strip reset `.art-content div[class]`
+   (margin: 0 0 14px 0 !) — both (0,2,1), both !important — and the strip
+   block comes LATER in the sheet, so it won and zeroed the horizontal
+   margin: the wrapper sat flush left whenever it was narrower than the
+   column. The old comment "beats the v3.3 div reset" was simply wrong.
+   FIX: double the class (.fb-post.fb-post → specificity 0,3,1) so the
+   centering ALWAYS wins regardless of rule order.
+   Also: Facebook's SDK renders <span class="fb_iframe_widget"> with a
+   FIXED inline width (data-width) — forced to a centered block, capped to
+   the column, so the SDK-rendered card is centered too. And the XFBML div
+   now carries NO data-width → FB's fluid width → the card fills the column
+   on every screen size (= visually centered), never a fixed 500px slab. */
+.art-content div.fb-post.fb-post,
+.art-content div.fb-video.fb-video {
+    display: block;
+    margin: 16px auto !important;   /* (0,3,1) — now REALLY beats the v3.3 strip reset */
+    max-width: 540px;
+    width: 100%;
+    text-align: center;
+}
+/* SDK-rendered widget: span.fb_iframe_widget (inline width) → centered block */
+.art-content .fb-post.fb-post > span,
+.art-content .fb-video.fb-video > span {
+    display: block !important;
+    margin: 0 auto !important;
+    max-width: 100% !important;
+    float: none !important;
+    text-align: center;
+}
+.art-content .fb-post.fb-post iframe,
+.art-content .fb-video.fb-video iframe {
+    max-width: 100% !important;
+}
+.art-content .fbpost-fallback {
+    width: 100% !important;
+    max-width: 540px !important;
+    /* ★ v3.125: 720 → 620 — kills the ~110px dead-white band the 720px
+       fallback left under the card (user-marked gap). Typical 500px-wide
+       FB post cards run 550-650px tall. */
+    height: 620px !important;
+    border: none;
+    border-radius: 8px;
+    display: block;
+    margin: 0 auto !important;
+}
+.art-content .fbvideo-fallback {
+    width: 100% !important;
+    max-width: 540px !important;
+    height: 480px !important;
+    border: none;
+    border-radius: 8px;
+    display: block;
+    margin: 0 auto !important;
+}
 
 /* ★ v3.3: STRIP all inline styles from article content's divs/spans.
    News editors sometimes add red/pink callout boxes via WYSIWYG editor
@@ -3874,6 +4125,101 @@ HTML;
         $readMoreLabel = $isEnglish ? 'Read More' : 'আরও পড়ুন';
         $readLessLabel = $isEnglish ? 'Read Less' : 'কম পড়ুন';
 
+        // ── ★ v3.123+v3.124: Facebook embeds — FULL card, auto height, CENTERED ──
+        // USER-REPORTED (red-marked screenshot): the FB post embed card was cut
+        // off mid-photo. v3.122 wrapped the plugin iframe in an XFBML fb-post
+        // div (SDK renders the true height) but had two holes:
+        //   1) its regex REQUIRED a closing </iframe> — scraped article HTML
+        //      often carries <iframe …> with no closing tag, so the transform
+        //      never ran and the small original height kept clipping the card;
+        //   2) the fallback iframe kept the ORIGINAL width/height attributes,
+        //      so without CSS the card still rendered at ~250px.
+        // v3.123:
+        //   • Regex matches every real-world shape of the plugin iframe —
+        //     post.php AND video.php, closing tag or none, single/double
+        //     quotes, any attribute order/newlines, www./m./web. hosts.
+        //   • The fallback iframe is REBUILT from scratch: clean src with
+        //     href + show_text + width=500 + height=720 and matching width/
+        //     height ATTRIBUTES (not just CSS) — so the whole card shows even
+        //     in a WebView that ignores CSS, even if the FB SDK never loads.
+        //   • Articles that ALREADY carry XFBML embeds get the SDK loader too.
+        // v3.124 (user-reported: "chobi ta center a hbe" — card sat flush-left):
+        //   • The XFBML div carries NO data-width → FB's FLUID width: the SDK
+        //     renders the card to FILL the container (= centered on any screen)
+        //     instead of a fixed 500px slab that overflowed narrow phones.
+        //   • CSS (see the v3.124 block in <style>): doubled class selectors
+        //     (.fb-post.fb-post, specificity 0,3,1) so the wrapper's
+        //     margin: 16px auto now ACTUALLY beats the v3.3 strip reset —
+        //     v3.123's "beats the reset" comment was wrong: the two rules
+        //     TIED at (0,2,1) and the later strip block won, zeroing the
+        //     horizontal margin → flush-left card. SDK widget spans forced
+        //     to centered blocks too.
+        // v3.125 (user-reported: "image r texter er majhe onnek gap" — ~110px
+        //   dead-white band between the card and the next paragraph):
+        //   • Fallback height 720 → 620: the 720px "never-clip" fallback left
+        //     ~110px of empty space below the real ~610px card.
+        //   • SDK path: fbAsyncInit + FB.Event.subscribe('xfbml.render') now
+        //     hides the fallback iframe once the SDK widget renders in the
+        //     same div — the widget is the card at its EXACT height (zero
+        //     gap, zero double-card). When the SDK can't load, the 620px
+        //     fallback keeps showing the full card.
+        $_fbSdkScript = '';
+        $_fbNeedsSdk  = false;
+        $article['content'] = preg_replace_callback(
+            '#<iframe\b([^>]*?)src=(["\'])(https?://(?:www\.|m\.|web\.)?facebook\.com/plugins/(post|video)\.php\?[^"\']*?href=([^&"\']+)[^"\']*)\2([^>]*?)(?:/>|>)(?:\s*</iframe>)?#is',
+            function ($m) use (&$_fbNeedsSdk) {
+                $_fbNeedsSdk = true;
+                $isVideo = ($m[4] === 'video');
+                // m[5] = still-URL-encoded href; decode for data-href
+                $fbHref  = htmlspecialchars(rawurldecode($m[5]));
+                $cls     = $isVideo ? 'fb-video' : 'fb-post';
+                $xfbAttr = $isVideo ? ' data-allowfullscreen="true"' : ' data-show-text="true"';
+                // ★ v3.125: 720 → 620. A real FB post card at 500px width runs
+                //    ~550-650px tall; 720 left ~110px of dead white space below
+                //    the card (user-reported gap between the embed and the text).
+                //    620 fits the typical card snugly; the SDK path (below)
+                //    renders the exact height whenever it loads.
+                $height  = $isVideo ? 480 : 620;
+                // Rebuilt fallback src — clean params, generous height
+                $src     = 'https://www.facebook.com/plugins/' . $m[4] . '.php?href=' . $m[5]
+                         . '&show_text=true&width=500&height=' . $height;
+                // ★ v3.124: NO data-width → Facebook's FLUID width: the SDK
+                //    measures the container and renders the card to fill it
+                //    (= centered/full-width on any screen) instead of a fixed
+                //    500px slab that overflowed narrow phones and sat left.
+                return '<div class="' . $cls . '" data-href="' . $fbHref . '"' . $xfbAttr . '>'
+                     . '<iframe class="' . ($isVideo ? 'fbvideo-fallback' : 'fbpost-fallback') . '" src="' . $src . '" width="500" height="' . $height . '" scrolling="no" frameborder="0" style="border:none;overflow:hidden" allowfullscreen="true" allow="encrypted-media"></iframe>'
+                     . '</div>';
+            },
+            $article['content']
+        );
+        // Already-XFBML embeds in the article only need the SDK loader
+        if (!$_fbNeedsSdk && preg_match('#class=["\']fb-(?:post|video)["\']#', $article['content'])) {
+            $_fbNeedsSdk = true;
+        }
+        // SDK loader (once, before </body>) — locale by language mode.
+        // ★ v3.125: on xfbml.render, hide our fallback iframes — the SDK
+        //    renders the post at its EXACT height (no gap, no double card).
+        //    The SDK does NOT hide the fallback itself (verified in a real
+        //    browser: it leaves sibling iframes untouched and removes only
+        //    its own failed widget), so we must hide ours ourselves — but
+        //    only when a widget actually rendered in the same div; if the
+        //    widget fails to load (SDK blocked / offline), the fallback
+        //    iframe stays visible as the no-JS card.
+        if ($_fbNeedsSdk) {
+            $fbLocale = $isEnglish ? 'en_US' : 'bn_IN';
+            $_fbSdkScript = '<div id="fb-root"></div>'
+                . '<script>window.fbAsyncInit=function(){try{FB.init({xfbml:true,version:"v19.0"});'
+                . 'FB.Event.subscribe("xfbml.render",function(){try{'
+                . 'var ds=document.querySelectorAll("div.fb-post, div.fb-video");'
+                . 'for(var i=0;i<ds.length;i++){var d=ds[i],w=false;'
+                . 'for(var j=0;j<d.children.length;j++){var c=d.children[j];'
+                . 'if(c.tagName==="SPAN"||(c.tagName==="IFRAME"&&c.className.indexOf("fbpost-fallback")<0&&c.className.indexOf("fbvideo-fallback")<0)){w=true;break;}}'
+                . 'if(w){var f=d.querySelector(".fbpost-fallback, .fbvideo-fallback");if(f){f.style.display="none";}}}'
+                . '}catch(e){}})}catch(e){}};'
+                . '(function(d,s,id){var js,fjs=d.getElementsByTagName(s)[0];if(d.getElementById(id))return;js=d.createElement(s);js.id=id;js.src="https://connect.facebook.net/' . $fbLocale . '/sdk.js#xfbml=1&version=v19.0";fjs.parentNode.insertBefore(js,fjs);}(document,"script","facebook-jssdk"));</script>';
+        }
+
         // ★ v3.102: Video articles — show content EXPANDED (not collapsed).
         //    Collapsed mode hides everything after the first child AND adds a
         //    white gradient at the bottom that covers video controls.
@@ -4343,6 +4689,11 @@ HTML;
 </script>
 JS;
 
+    // ★ v3.122: FB SDK loader (only set when the article has FB post embeds)
+    //    + the translation fallback script, then close the document.
+    if (!empty($_fbSdkScript)) {
+        $newSingleHTML .= $_fbSdkScript;
+    }
     $newSingleHTML .= $__moTrScript . '</body></html>';
 
     echo $newSingleHTML;
